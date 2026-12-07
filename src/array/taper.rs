@@ -102,7 +102,19 @@ pub fn cosine_on_pedestal(positions: &[Vec3], radius_m: f64, pedestal: f64, expo
 /// `F(m) = [(n̄−1)!]² / [(n̄−1+m)! (n̄−1−m)!] · Π_{n=1}^{n̄−1} (1 − m² / (σ² (A² + (n − ½)²)))`,
 /// `A = acosh(R)/π`, `R = 10^(SLL/20)`, `σ² = n̄² / (A² + (n̄ − ½)²)`.
 ///
-/// For `N` elements at spacing `d` use `length_m = N d`.
+/// For `N` elements at spacing `d` use `length_m = N d`. Source: T. T.
+/// Taylor, "Design of line-source antennas for narrow beamwidth and low side
+/// lobes", IRE Trans. Antennas Propag. AP-3, 1955; Balanis, *Antenna
+/// Theory*, §7.6.3.
+///
+/// ```
+/// use antenna_r::array::taper::taylor;
+/// // 8 elements at spacing 0.5 (any unit): symmetric, peaked at the centre.
+/// let x: Vec<f64> = (0..8).map(|i| (i as f64 - 3.5) * 0.5).collect();
+/// let w = taylor(&x, 4.0, 4, 30.0).unwrap();
+/// assert!((w[3] - 1.0).abs() < 1e-12 && (w[0] - w[7]).abs() < 1e-12);
+/// assert!(w[0] < w[3]);
+/// ```
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
@@ -149,10 +161,22 @@ fn factorial_ratio(k: u32, m: u32) -> f64 {
 }
 
 /// Dolph–Chebyshev taper of `n` equally spaced elements with all side lobes
-/// `sll_db` below the main beam (exact for spacing ≥ λ/2 at broadside).
+/// `sll_db` below the main beam. At broadside every side lobe is at the
+/// design level for spacings `λ/2 ≤ d ≤ d_max = (λ/π) acos(−1/x0)`; beyond
+/// `d_max` the grating lobe rises above it.
 ///
 /// The array factor `T_(n−1)(x0 cos(ψ/2))`, `x0 = cosh(acosh(R)/(n − 1))`,
-/// is sampled at `n` points and inverted with a DFT.
+/// is sampled at `n` points and inverted with a DFT. Source: C. L. Dolph,
+/// "A current distribution for broadside arrays which optimizes the
+/// relationship between beam width and side-lobe level", Proc. IRE 34, 1946;
+/// Balanis, *Antenna Theory*, §6.8.3.
+///
+/// ```
+/// use antenna_r::array::taper::chebyshev;
+/// let w = chebyshev(5, 20.0).unwrap();
+/// assert_eq!(w.len(), 5);
+/// assert!((w[2] - 1.0).abs() < 1e-12 && (w[0] - w[4]).abs() < 1e-12);
+/// ```
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)

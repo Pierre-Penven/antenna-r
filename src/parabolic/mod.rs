@@ -92,11 +92,10 @@ impl GainPattern for UniformAperture {
 /// function of `x = k a sinθ` (`k_radius = π D / λ`).
 #[inline]
 fn aperture_gain(peak_dbi: f64, floor_dbi: f64, k_radius: f64, dir: Direction, field: impl Fn(f64) -> f64) -> f64 {
-    let w = dir.w();
-    if w.is_nan() {
+    if dir.is_nan() {
         return f64::NAN;
     }
-    if w <= 0.0 {
+    if dir.w() <= 0.0 {
         return floor_dbi;
     }
     let x = k_radius * dir.u().hypot(dir.v());
@@ -223,6 +222,13 @@ pub const DEFAULT_BEAMWIDTH_FACTOR_DEG: f64 = rf_r::antenna::HPBW_FACTOR_DEG;
 impl GaussianBeam {
     /// Circular Gaussian beam with full −3 dB beamwidth `beamwidth_3db_rad`.
     ///
+    /// ```
+    /// use antenna_r::{Direction, GainPattern, parabolic::GaussianBeam};
+    /// let b = GaussianBeam::new(40.0, 0.02).unwrap();
+    /// // −3 dB at half the beamwidth off boresight.
+    /// assert!((b.gain_dbi(Direction::from_theta_phi(0.01, 1.0)) - 37.0).abs() < 1e-12);
+    /// ```
+    ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
     /// for a non-finite gain or a beamwidth outside `(0, π]`.
@@ -232,6 +238,14 @@ impl GaussianBeam {
 
     /// Elliptical Gaussian beam: beamwidths along and across the major axis
     /// at azimuth `orientation_rad`.
+    ///
+    /// ```
+    /// use antenna_r::parabolic::GaussianBeam;
+    /// use std::f64::consts::FRAC_PI_2;
+    /// let b = GaussianBeam::elliptical(30.0, 0.04, 0.02, FRAC_PI_2).unwrap();
+    /// assert!((b.beamwidth_rad(FRAC_PI_2) - 0.04).abs() < 1e-15);
+    /// assert!((b.beamwidth_rad(0.0) - 0.02).abs() < 1e-15);
+    /// ```
     ///
     /// # Errors
     /// As [`GaussianBeam::new`], plus a non-finite orientation.
@@ -293,6 +307,10 @@ impl GaussianBeam {
 impl GainPattern for GaussianBeam {
     #[inline]
     fn gain_dbi(&self, dir: Direction) -> f64 {
+        // `max` below would turn a NaN gain into the floor.
+        if dir.is_nan() {
+            return f64::NAN;
+        }
         let theta = dir.theta_rad();
         let bw = self.beamwidth_rad(dir.v().atan2(dir.u()));
         let r = theta / bw;
@@ -461,6 +479,13 @@ mod tests {
         let floored = g.with_floor_dbi(0.0).unwrap();
         assert_eq!(floored.gain_dbi(Direction::from_theta_phi(1.0, 0.0)), 0.0);
         assert_eq!(floored.peak_gain_dbi(), 40.0);
+    }
+
+    #[test]
+    fn gaussian_propagates_nan_instead_of_returning_the_floor() {
+        let g = GaussianBeam::new(40.0, 0.02).unwrap();
+        assert!(g.gain_dbi(Direction::from_theta_phi(f64::NAN, 0.0)).is_nan());
+        assert!(g.gain_dbi(Direction::from_theta_phi(0.0, f64::NAN)).is_nan());
     }
 
     #[test]

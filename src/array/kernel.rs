@@ -34,7 +34,8 @@ use crate::array::{PhasedArray, SteeringMode, wavenumber};
 use crate::error::{Result, invalid, require_positive};
 use crate::math::Complex;
 
-/// Largest 2D table accepted (samples).
+/// Largest table accepted (samples): a 2D table of `count²` samples, or a 1D
+/// table of `count` samples.
 pub const MAX_TABLE_SAMPLES: usize = 64_000_000;
 
 /// Relative tolerance on element coordinates and weights when detecting a
@@ -140,8 +141,8 @@ impl<E> PhasedArray<E> {
     /// # Errors
     /// [`crate::AntennaError::InvalidParameter`] for a non-positive frequency
     /// or step, a non-planar array (`z ≠ 0`), quantised phases (the steering
-    /// phase then changes the beam shape), or a 2D table above
-    /// [`MAX_TABLE_SAMPLES`].
+    /// phase then changes the beam shape), or a table above
+    /// [`MAX_TABLE_SAMPLES`] (a step too small).
     pub fn kernel(&self, freq_hz: f64, step_uv: f64) -> Result<ArrayKernel> {
         require_positive("freq_hz", freq_hz)?;
         require_positive("step_uv", step_uv)?;
@@ -171,8 +172,8 @@ impl<E> PhasedArray<E> {
         let reach = 1.0 + squint;
         let shape = match separable(&g.x, &g.y, &weights) {
             Some((xs, a, ys, b)) => Shape::Separable {
-                x: table_1d(&xs, &a, k, reach, step_uv),
-                y: table_1d(&ys, &b, k, reach, step_uv),
+                x: table_1d(&xs, &a, k, reach, step_uv)?,
+                y: table_1d(&ys, &b, k, reach, step_uv)?,
             },
             None => Shape::Grid(table_2d(&g.x, &g.y, &weights, k, reach, step_uv)?),
         };
@@ -281,23 +282,34 @@ fn row(positions: &[f64], weights: &[Complex], k: f64, lo: f64, step: f64, count
     }
 }
 
-fn samples(reach: f64, step: f64) -> usize {
-    (2.0 * reach / step).ceil() as usize + 2
-}
-
-fn table_1d(positions: &[f64], weights: &[Complex], k: f64, reach: f64, step: f64) -> Table1d {
-    let count = samples(reach, step);
-    let mut values = vec![0.0; count];
-    row(positions, weights, k, -reach, step, count, &mut values);
-    Table1d {
-        lo: -reach,
-        step,
-        values,
+/// Samples per table axis covering `[−reach, reach]` every `step`, checked
+/// in floating point (a tiny step must not overflow the count) against
+/// [`MAX_TABLE_SAMPLES`].
+fn samples(reach: f64, step: f64) -> Result<usize> {
+    let count = (2.0 * reach / step).ceil() + 2.0;
+    if count <= MAX_TABLE_SAMPLES as f64 {
+        Ok(count as usize)
+    } else {
+        Err(invalid(
+            "step_uv",
+            format!("{step} needs {count} samples per axis; use a larger step"),
+        ))
     }
 }
 
+fn table_1d(positions: &[f64], weights: &[Complex], k: f64, reach: f64, step: f64) -> Result<Table1d> {
+    let count = samples(reach, step)?;
+    let mut values = vec![0.0; count];
+    row(positions, weights, k, -reach, step, count, &mut values);
+    Ok(Table1d {
+        lo: -reach,
+        step,
+        values,
+    })
+}
+
 fn table_2d(x: &[f64], y: &[f64], weights: &[Complex], k: f64, reach: f64, step: f64) -> Result<Table2d> {
-    let count = samples(reach, step);
+    let count = samples(reach, step)?;
     if count.saturating_mul(count) > MAX_TABLE_SAMPLES {
         return Err(invalid(
             "step_uv",
@@ -347,6 +359,7 @@ fn table_2d(x: &[f64], y: &[f64], weights: &[Complex], k: f64, reach: f64, step:
 mod tests {
     use super::*;
     use crate::array::lattice::{rectangular, triangular};
+    use crate::error::AntennaError;
     use crate::{Direction, Isotropic};
 
     const F: f64 = 20e9;
@@ -446,21 +459,36 @@ mod tests {
         assert!(!f.kernel(F, 2e-3).unwrap().is_separable());
     }
 
+    fn assert_invalid(result: &Result<ArrayKernel>, name: &str) {
+        assert!(
+            matches!(result, Err(AntennaError::InvalidParameter { name: n, .. }) if *n == name),
+            "{name}: {result:?}"
+        );
+    }
+
     #[test]
     fn rejects_what_is_not_shift_invariant_or_too_large() {
         let a = square(4);
-        assert!(a.kernel(0.0, 1e-3).is_err());
-        assert!(a.kernel(F, 0.0).is_err());
-        assert!(a.clone().with_phase_bits(Some(4)).unwrap().kernel(F, 1e-3).is_err());
+        assert_invalid(&a.kernel(0.0, 1e-3), "freq_hz");
+        assert_invalid(&a.kernel(F, 0.0), "step_uv");
+        assert_invalid(
+            &a.clone().with_phase_bits(Some(4)).unwrap().kernel(F, 1e-3),
+            "phase_bits",
+        );
+        // Tiny steps: the sample count would overflow (2D) or exhaust memory (1D).
+        assert!(a.kernel(F, 1e-3).unwrap().is_separable());
+        assert_invalid(&a.kernel(F, 1e-300), "step_uv");
+        assert_invalid(&a.kernel(F, 1e-10), "step_uv");
         let lifted = vec![
             geometry_r::math::Vec3::new(0.0, 0.0, 0.0),
             geometry_r::math::Vec3::new(0.01, 0.0, 0.005),
         ];
         let z = PhasedArray::new(Isotropic::new(0.0).unwrap(), &lifted, F).unwrap();
-        assert!(z.kernel(F, 1e-3).is_err());
+        assert_invalid(&z.kernel(F, 1e-3), "positions");
         let d = lambda() / 2.0;
         let tri = PhasedArray::new(Isotropic::new(0.0).unwrap(), &triangular(4, 4, d, d).unwrap(), F).unwrap();
-        assert!(tri.kernel(F, 1e-5).is_err());
+        assert_invalid(&tri.kernel(F, 1e-5), "step_uv");
+        assert_invalid(&tri.kernel(F, 1e-300), "step_uv");
     }
 
     #[test]

@@ -108,6 +108,10 @@ impl ExcitationLimits {
 }
 
 /// Phase rounded to `bits` bits (`2π / 2^bits` steps); unchanged for `None`.
+/// Every `bits` value is accepted: `Some(0)` is a single phase state (every
+/// phase rounds to a multiple of 2π), and large values approach no
+/// quantisation. [`PhasedArray`](crate::array::PhasedArray) uses the same
+/// rounding (and accepts 1–16 bits).
 ///
 /// ```
 /// use antenna_r::array::excitation::quantise_phase;
@@ -117,13 +121,11 @@ impl ExcitationLimits {
 /// ```
 #[must_use]
 pub fn quantise_phase(phase_rad: f64, bits: Option<u8>) -> f64 {
-    match bits {
-        Some(b) => {
-            let q = TAU / f64::from(1u32 << b);
-            (phase_rad / q).round() * q
-        }
-        None => phase_rad,
-    }
+    bits.map_or(phase_rad, |b| {
+        // 2^b as f64 is exact for every u8 (no integer shift to overflow).
+        let q = TAU / f64::from(b).exp2();
+        (phase_rad / q).round() * q
+    })
 }
 
 #[cfg(test)]
@@ -240,5 +242,10 @@ mod tests {
         assert_close(quantise_phase(0.8, Some(1)), 0.0, 1e-15);
         assert_close(quantise_phase(2.0, Some(1)), std::f64::consts::PI, 1e-15);
         assert_close(quantise_phase(-0.5, Some(3)), -std::f64::consts::FRAC_PI_4, 1e-15);
+        // Out-of-range bit counts neither panic nor give nonsense.
+        assert_eq!(quantise_phase(2.0, Some(0)), 0.0);
+        assert_eq!(quantise_phase(4.0, Some(0)), TAU);
+        assert_close(quantise_phase(1.0, Some(40)), 1.0, 1e-11);
+        assert_close(quantise_phase(1.0, Some(255)), 1.0, 1e-15);
     }
 }

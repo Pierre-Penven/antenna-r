@@ -43,7 +43,14 @@ pub fn linear(n: usize, spacing_m: f64) -> Result<Vec<Vec3>> {
     rectangular(n, 1, spacing_m, 1.0)
 }
 
-/// `nx × ny` rectangular grid, X varying fastest.
+/// `nx × ny` rectangular grid, X varying fastest, centred on the origin.
+///
+/// ```
+/// use antenna_r::array::lattice::rectangular;
+/// let p = rectangular(3, 2, 0.5, 0.5).unwrap();
+/// assert_eq!(p.len(), 6);
+/// assert!((p[0].x + 0.5).abs() < 1e-15 && (p[0].y + 0.25).abs() < 1e-15);
+/// ```
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
@@ -54,6 +61,12 @@ pub fn rectangular(nx: usize, ny: usize, dx_m: f64, dy_m: f64) -> Result<Vec<Vec
 
 /// Triangular grid: rectangular rows with every odd row shifted by `dx/2`
 /// (equilateral for `dy = dx·√3/2`).
+///
+/// ```
+/// use antenna_r::array::lattice::triangular;
+/// let p = triangular(2, 2, 1.0, 0.866).unwrap();
+/// assert!((p[2].x - p[0].x - 0.5).abs() < 1e-12); // second row shifted by dx/2
+/// ```
 ///
 /// # Errors
 /// As [`rectangular`].
@@ -83,6 +96,12 @@ fn lattice(nx: usize, ny: usize, dx_m: f64, dy_m: f64, odd_row_shift: f64) -> Re
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
 /// for a non-positive spacing.
+///
+/// ```
+/// use antenna_r::array::lattice::concentric_rings;
+/// // Centre, then round(2π·0.5/0.5) = 6 and round(2π·1/0.5) = 13 elements.
+/// assert_eq!(concentric_rings(2, 0.5, 0.5).unwrap().len(), 1 + 6 + 13);
+/// ```
 pub fn concentric_rings(n_rings: usize, ring_spacing_m: f64, element_spacing_m: f64) -> Result<Vec<Vec3>> {
     require_positive("ring_spacing_m", ring_spacing_m)?;
     require_positive("element_spacing_m", element_spacing_m)?;
@@ -98,7 +117,13 @@ pub fn concentric_rings(n_rings: usize, ring_spacing_m: f64, element_spacing_m: 
     Ok(points)
 }
 
-/// Keeps the points whose X-Y distance from the origin is at most `radius_m`.
+/// Relative tolerance of the mask boundaries: points this close to the edge
+/// (relative to the aperture size) are kept, so lattice points that lie on
+/// the boundary in exact arithmetic are not lost to rounding.
+const BOUNDARY_TOL: f64 = 1e-12;
+
+/// Keeps the points whose X-Y distance from the origin is at most `radius_m`
+/// (boundary included).
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
@@ -108,11 +133,20 @@ pub fn circular_mask(points: &[Vec3], radius_m: f64) -> Result<Vec<Vec3>> {
     Ok(points
         .iter()
         .copied()
-        .filter(|p| p.x.hypot(p.y) <= radius_m * (1.0 + 1e-12))
+        .filter(|p| p.x.hypot(p.y) <= radius_m * (1.0 + BOUNDARY_TOL))
         .collect())
 }
 
-/// Keeps the points inside a polygon of X-Y vertices (even-odd rule).
+/// Keeps the points inside a polygon of X-Y vertices (even-odd rule) or on
+/// its boundary, like [`circular_mask`].
+///
+/// ```
+/// use antenna_r::array::lattice::{polygon_mask, rectangular};
+/// // A 5 × 5 grid at 1 m spacing and a ±2 m square: the edge elements are kept.
+/// let grid = rectangular(5, 5, 1.0, 1.0).unwrap();
+/// let square = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)];
+/// assert_eq!(polygon_mask(&grid, &square).unwrap().len(), 25);
+/// ```
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
@@ -124,7 +158,34 @@ pub fn polygon_mask(points: &[Vec3], polygon: &[(f64, f64)]) -> Result<Vec<Vec3>
     if polygon.iter().any(|(x, y)| !(x.is_finite() && y.is_finite())) {
         return Err(invalid("polygon", "vertices must be finite"));
     }
-    Ok(points.iter().copied().filter(|p| inside(polygon, p.x, p.y)).collect())
+    let size = polygon.iter().fold(0.0_f64, |m, (x, y)| m.max(x.abs()).max(y.abs()));
+    let tol = BOUNDARY_TOL * size;
+    Ok(points
+        .iter()
+        .copied()
+        .filter(|p| inside(polygon, p.x, p.y) || on_boundary(polygon, p.x, p.y, tol))
+        .collect())
+}
+
+/// Whether `(x, y)` lies within `tol` of an edge of the polygon.
+fn on_boundary(polygon: &[(f64, f64)], x: f64, y: f64, tol: f64) -> bool {
+    let mut j = polygon.len() - 1;
+    for (i, &(xi, yi)) in polygon.iter().enumerate() {
+        let (xj, yj) = polygon[j];
+        let (dx, dy) = (xj - xi, yj - yi);
+        let len2 = dx.mul_add(dx, dy * dy);
+        // Projection of the point on the segment, clamped to its ends.
+        let t = if len2 > 0.0 {
+            ((x - xi).mul_add(dx, (y - yi) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if (x - t.mul_add(dx, xi)).hypot(y - t.mul_add(dy, yi)) <= tol {
+            return true;
+        }
+        j = i;
+    }
+    false
 }
 
 fn inside(polygon: &[(f64, f64)], x: f64, y: f64) -> bool {
@@ -201,8 +262,14 @@ mod tests {
         let tiny = concentric_rings(1, 0.01, 1.0).unwrap();
         assert_eq!(tiny.len(), 2);
         assert_eq!(concentric_rings(0, 1.0, 1.0).unwrap(), vec![Vec3::ZERO]);
-        assert!(concentric_rings(1, 0.0, 1.0).is_err());
-        assert!(concentric_rings(1, 1.0, -1.0).is_err());
+        assert!(matches!(
+            concentric_rings(1, 0.0, 1.0),
+            Err(AntennaError::InvalidParameter { .. })
+        ));
+        assert!(matches!(
+            concentric_rings(1, 1.0, -1.0),
+            Err(AntennaError::InvalidParameter { .. })
+        ));
     }
 
     #[test]
@@ -210,7 +277,10 @@ mod tests {
         let p = rectangular(5, 5, 1.0, 1.0).unwrap();
         let kept = circular_mask(&p, 1.0).unwrap();
         assert_eq!(kept.len(), 5);
-        assert!(circular_mask(&p, 0.0).is_err());
+        assert!(matches!(
+            circular_mask(&p, 0.0),
+            Err(AntennaError::InvalidParameter { name: "radius_m", .. })
+        ));
     }
 
     #[test]
@@ -222,7 +292,31 @@ mod tests {
         let kept = polygon_mask(&p, &triangle).unwrap();
         assert_eq!(kept.len(), 15);
         assert!(kept.iter().all(|q| q.x + q.y <= 1e-12));
-        assert!(polygon_mask(&p, &square[..2]).is_err());
-        assert!(polygon_mask(&p, &[(0.0, 0.0), (1.0, f64::NAN), (1.0, 1.0)]).is_err());
+        assert!(matches!(
+            polygon_mask(&p, &square[..2]),
+            Err(AntennaError::InvalidParameter { name: "polygon", .. })
+        ));
+        assert!(matches!(
+            polygon_mask(&p, &[(0.0, 0.0), (1.0, f64::NAN), (1.0, 1.0)]),
+            Err(AntennaError::InvalidParameter { name: "polygon", .. })
+        ));
+    }
+
+    #[test]
+    fn polygon_mask_keeps_points_on_every_edge() {
+        // ±2 m square over a 5 × 5 grid at 1 m: the half-open even-odd rule
+        // alone keeps 16 points and shifts the centroid by −0.5 m.
+        let p = rectangular(5, 5, 1.0, 1.0).unwrap();
+        let square = [(-2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)];
+        let kept = polygon_mask(&p, &square).unwrap();
+        assert_eq!(kept.len(), 25);
+        let c = kept.iter().fold(Vec3::ZERO, |a, q| a + *q);
+        assert_close(c.norm(), 0.0, 1e-12);
+        // A degenerate (zero-length) edge does not break the boundary test.
+        let with_repeat = [(-2.0, -2.0), (2.0, -2.0), (2.0, -2.0), (2.0, 2.0), (-2.0, 2.0)];
+        assert_eq!(polygon_mask(&p, &with_repeat).unwrap().len(), 25);
+        // Points just outside stay outside.
+        let outside = [Vec3::new(2.0 + 1e-6, 0.0, 0.0)];
+        assert_eq!(polygon_mask(&outside, &square).unwrap(), Vec::<Vec3>::new());
     }
 }

@@ -10,7 +10,17 @@ use crate::pattern::GainPattern;
 /// Directions per rayon task: large enough to amortise scheduling.
 const CHUNK: usize = 1024;
 
-/// Gains for many directions on all cores.
+/// Gains for many directions on all cores, bit for bit equal to
+/// [`GainPattern::gain_dbi_batch`].
+///
+/// ```
+/// use antenna_r::{CosineQ, Direction, GainPattern, batch::par_gain_dbi_batch};
+/// let p = CosineQ::new(2.0).unwrap();
+/// let dirs: Vec<Direction> = (0..5000).map(|i| Direction::from_theta_phi(i as f64 * 3e-4, 0.0)).collect();
+/// let mut out = vec![0.0; dirs.len()];
+/// par_gain_dbi_batch(&p, &dirs, &mut out);
+/// assert_eq!(out[1234], p.gain_dbi(dirs[1234]));
+/// ```
 ///
 /// # Panics
 /// Panics if `dirs.len() != out.len()`.
@@ -21,7 +31,18 @@ pub fn par_gain_dbi_batch<P: GainPattern + ?Sized>(pattern: &P, dirs: &[Directio
         .for_each(|(o, d)| pattern.gain_dbi_batch(d, o));
 }
 
-/// Phased-array gains at `freq_hz` for many directions on all cores.
+/// Phased-array gains at `freq_hz` for many directions on all cores, bit
+/// for bit equal to [`PhasedArray::gain_dbi_at`].
+///
+/// ```
+/// use antenna_r::{Direction, Isotropic, array::{PhasedArray, lattice::linear}, batch::par_array_gain_dbi_at};
+/// let lambda = rf_r::fspl::wavelength_m(10e9);
+/// let a = PhasedArray::new(Isotropic::new(0.0).unwrap(), &linear(8, lambda / 2.0).unwrap(), 10e9).unwrap();
+/// let dirs: Vec<Direction> = (0..100).map(|i| Direction::from_theta_phi(i as f64 * 0.01, 0.0)).collect();
+/// let mut out = vec![0.0; dirs.len()];
+/// par_array_gain_dbi_at(&a, &dirs, 11e9, &mut out);
+/// assert_eq!(out[42], a.gain_dbi_at(dirs[42], 11e9));
+/// ```
 ///
 /// # Panics
 /// Panics if `dirs.len() != out.len()`.

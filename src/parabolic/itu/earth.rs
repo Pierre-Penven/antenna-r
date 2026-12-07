@@ -32,8 +32,10 @@ pub enum S465Variant {
 /// φmin = max(2°, 114 (D/λ)^−1.09)       for D/λ < 50
 /// ```
 ///
-/// Below `φmin` the crate uses the main lobe described on `MainLobe`
-/// (RR Appendix 7 parabola), since S.465 defines none.
+/// Below `φmin`, where S.465 defines no gain, the crate uses the RR
+/// Appendix 7 parabola `Gmax − 2.5·10⁻³ (D/λ · φ)²`, not lower than the
+/// envelope value at `φmin` and never above `Gmax`, so the pattern is
+/// continuous at `φmin`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ItuS465 {
     main: MainLobe,
@@ -54,8 +56,10 @@ impl ItuS465 {
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-    /// for a non-positive `D/λ`, a non-finite gain, or a variant whose
-    /// condition on `D/λ` is not met (Note 4: `D/λ ≤ 100`; Note 5: `D/λ < 33.3`).
+    /// for a non-positive `D/λ`, a non-finite gain, a variant whose
+    /// condition on `D/λ` is not met (Note 4: `D/λ ≤ 100`; Note 5: `D/λ < 33.3`),
+    /// a `D/λ` so small that `φmin ≥ 48°`, or a peak gain below the envelope
+    /// gain at `φmin` (the main lobe would rise above `Gmax`).
     pub fn new(d_over_lambda: f64, peak_gain_dbi: f64, variant: S465Variant) -> Result<Self> {
         let dl = require_d_over_lambda(d_over_lambda)?;
         let gmax = require_finite("peak_gain_dbi", peak_gain_dbi)?;
@@ -75,14 +79,9 @@ impl ItuS465 {
                 (100.0 / dl, 52.0 - ten_log_dl, 10.0 - ten_log_dl)
             }
         };
-        let side = |phi: f64| near_constant_db - 25.0 * phi.log10();
+        let gain_at_phi_min_dbi = near_constant_db - 25.0 * phi_min_deg.log10();
         Ok(Self {
-            main: MainLobe {
-                peak_gain_dbi: gmax,
-                d_over_lambda: dl,
-                phi_min_deg,
-                gain_at_phi_min_dbi: side(phi_min_deg),
-            },
+            main: MainLobe::new(gmax, dl, phi_min_deg, gain_at_phi_min_dbi)?,
             near_constant_db,
             far_gain_dbi,
         })
@@ -148,7 +147,8 @@ impl GainPattern for ItuS465 {
 ///   = −10             dBi   48° ≤ φ ≤ 180°      (S.465)
 /// ```
 ///
-/// Below `φmin` the main lobe of [`ItuS465`] is used.
+/// Below `φmin` the Appendix 7 main lobe of [`ItuS465`] is used, floored at
+/// the S.580 value at `φmin` (`29 − 25 log φmin`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ItuS580 {
     main: MainLobe,
@@ -164,9 +164,17 @@ const S580_BRIDGE_DBI: f64 = -3.5;
 impl ItuS580 {
     /// Design-objective pattern for `D/λ ≥ 50` and peak gain `peak_gain_dbi`.
     ///
+    /// ```
+    /// use antenna_r::{Direction, GainPattern, parabolic::itu::ItuS580};
+    /// let p = ItuS580::new(200.0, 52.0).unwrap();
+    /// let g = p.gain_dbi(Direction::from_theta_phi(10f64.to_radians(), 0.0));
+    /// assert!((g - 4.0).abs() < 1e-9); // 29 − 25 log 10
+    /// ```
+    ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-    /// for `D/λ < 50` (Note 3) or a non-finite gain.
+    /// for `D/λ < 50` (Note 3), a non-finite gain, or a peak gain below the
+    /// objective at `φmin`.
     pub fn new(d_over_lambda: f64, peak_gain_dbi: f64) -> Result<Self> {
         let dl = require_d_over_lambda(d_over_lambda)?;
         if dl < 50.0 {
@@ -175,12 +183,7 @@ impl ItuS580 {
         let gmax = require_finite("peak_gain_dbi", peak_gain_dbi)?;
         let phi_min_deg = (100.0 / dl).max(1.0);
         Ok(Self {
-            main: MainLobe {
-                peak_gain_dbi: gmax,
-                d_over_lambda: dl,
-                phi_min_deg,
-                gain_at_phi_min_dbi: 29.0 - 25.0 * phi_min_deg.log10(),
-            },
+            main: MainLobe::new(gmax, dl, phi_min_deg, 29.0 - 25.0 * phi_min_deg.log10())?,
         })
     }
 
@@ -447,9 +450,46 @@ mod tests {
         assert_close(at_deg(&p, 0.5), 41.75, 1e-9);
         // Floor at the envelope value at φmin (32 dBi).
         assert_close(at_deg(&p, 0.99), 32.0, 1e-9);
-        // Small dish whose envelope exceeds Gmax near φmin: capped at Gmax.
-        let small = ItuS465::new(10.0, 10.0, S465Variant::Standard).unwrap();
-        assert!(at_deg(&small, 1.0) <= 10.0);
+        // Small dish: continuous at φmin = 9.27°, where the envelope gives 7.83 dBi.
+        let small = ItuS465::new(10.0, 28.0, S465Variant::Standard).unwrap();
+        let phi_min = small.phi_min_deg();
+        assert_close(at_deg(&small, phi_min - 1e-9), at_deg(&small, phi_min), 1e-6);
+    }
+
+    #[test]
+    fn s465_rejects_a_peak_below_the_envelope_at_phi_min() {
+        // D/λ = 10: φmin = 9.27°, envelope 7.83 dBi there; Gmax = 5 dBi would
+        // let the pattern jump above its own peak.
+        assert!(matches!(
+            ItuS465::new(10.0, 5.0, S465Variant::Standard),
+            Err(AntennaError::InvalidParameter {
+                name: "peak_gain_dbi",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ItuS580::new(100.0, 28.0),
+            Err(AntennaError::InvalidParameter {
+                name: "peak_gain_dbi",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn s465_rejects_a_phi_min_in_the_far_region() {
+        // Standard, D/λ = 2.2: φmin = 114 · 2.2^−1.09 = 48.6°.
+        for (dl, variant) in [(2.2, S465Variant::Standard), (2.0, S465Variant::Pre1993)] {
+            assert!(matches!(
+                ItuS465::new(dl, 20.0, variant),
+                Err(AntennaError::InvalidParameter {
+                    name: "d_over_lambda",
+                    ..
+                })
+            ));
+        }
+        // Just above the limit the pattern is accepted.
+        assert!(ItuS465::new(2.3, 20.0, S465Variant::Standard).unwrap().phi_min_deg() < FAR_ANGLE_DEG);
     }
 
     #[test]
@@ -479,8 +519,20 @@ mod tests {
 
     #[test]
     fn s465_validation_and_nan() {
-        assert!(ItuS465::new(0.0, 30.0, S465Variant::Standard).is_err());
-        assert!(ItuS465::new(100.0, f64::NAN, S465Variant::Standard).is_err());
+        assert!(matches!(
+            ItuS465::new(0.0, 30.0, S465Variant::Standard),
+            Err(AntennaError::InvalidParameter {
+                name: "d_over_lambda",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ItuS465::new(100.0, f64::NAN, S465Variant::Standard),
+            Err(AntennaError::InvalidParameter {
+                name: "peak_gain_dbi",
+                ..
+            })
+        ));
         let p = ItuS465::new(100.0, 48.0, S465Variant::Standard).unwrap();
         assert!(p.gain_at_deg(f64::NAN).is_nan());
         assert!(at_deg(&p, f64::NAN).is_nan());

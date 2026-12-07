@@ -278,8 +278,11 @@ pub fn mean_gain_db(pattern: &dyn GainPattern, n_theta: usize, n_phi: usize) -> 
     mean_gain_db_piecewise(pattern, &[0.0, PI], n_theta, n_phi)
 }
 
-/// Directivity (dBi) implied by a pattern: peak gain minus the mean gain,
-/// with the same integration parameters as [`mean_gain_db_piecewise`].
+/// Directivity (dBi) implied by a pattern: [`GainPattern::peak_gain_dbi`]
+/// minus the mean gain, with the same integration parameters as
+/// [`mean_gain_db_piecewise`]. When `peak_gain_dbi` is only an upper bound
+/// (phased arrays), subtract the mean gain from the [`find_peak`] value
+/// instead.
 ///
 /// # Panics
 /// Same as [`mean_gain_db_piecewise`].

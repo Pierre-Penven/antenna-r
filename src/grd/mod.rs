@@ -234,13 +234,17 @@ impl GridPattern {
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
+    /// for an invalid axis (see [`GridAxis::new`]; the fields are public),
     /// when the value count is not `x.count · y.count`, a value is `+inf`,
     /// or no value is present.
     pub fn new(grid: GridType, x: GridAxis, y: GridAxis, mut gain_dbi: Vec<f64>) -> Result<Self> {
-        if gain_dbi.len() != x.count * y.count {
+        let x = GridAxis::new(x.start, x.end, x.count)?;
+        let y = GridAxis::new(y.start, y.end, y.count)?;
+        let expected = x.count.checked_mul(y.count);
+        if expected != Some(gain_dbi.len()) {
             return Err(invalid(
                 "gain_dbi",
-                format!("expected {} values, got {}", x.count * y.count, gain_dbi.len()),
+                format!("expected {} × {} values, got {}", x.count, y.count, gain_dbi.len()),
             ));
         }
         if gain_dbi.contains(&f64::INFINITY) {
@@ -402,7 +406,7 @@ impl GridPattern {
 
 impl GainPattern for GridPattern {
     fn gain_dbi(&self, dir: Direction) -> f64 {
-        if dir.w().is_nan() {
+        if dir.is_nan() {
             return f64::NAN;
         }
         let clamp = self.out_of_grid == OutOfGrid::Clamp;
@@ -531,12 +535,38 @@ mod tests {
             GridPattern::new(GridType::Uv, x, x, vec![0.0; 3]),
             Err(AntennaError::InvalidParameter { name: "gain_dbi", .. })
         ));
-        assert!(GridPattern::new(GridType::Uv, x, x, vec![f64::INFINITY; 4]).is_err());
-        assert!(GridPattern::new(GridType::Uv, x, x, vec![f64::NAN; 4]).is_err());
+        assert!(matches!(
+            GridPattern::new(GridType::Uv, x, x, vec![f64::INFINITY; 4]),
+            Err(AntennaError::InvalidParameter { name: "gain_dbi", .. })
+        ));
+        assert!(matches!(
+            GridPattern::new(GridType::Uv, x, x, vec![f64::NAN; 4]),
+            Err(AntennaError::InvalidParameter { name: "gain_dbi", .. })
+        ));
         let p = GridPattern::new(GridType::Uv, x, x, vec![f64::NEG_INFINITY, 0.0, 0.0, 0.0]).unwrap();
         assert_eq!(p.values_dbi()[0], MIN_GRID_GAIN_DBI);
         assert_eq!(p.grid_type(), GridType::Uv);
         assert_eq!(p.axes(), (x, x));
+    }
+
+    #[test]
+    fn construction_revalidates_public_axis_fields_and_overflowing_counts() {
+        let x = GridAxis::new(0.0, 1.0, 2).unwrap();
+        let reversed = GridAxis {
+            start: 1.0,
+            end: 0.0,
+            count: 2,
+        };
+        assert!(matches!(
+            GridPattern::new(GridType::Uv, reversed, x, vec![0.0; 4]),
+            Err(AntennaError::InvalidParameter { name: "end", .. })
+        ));
+        // x.count · y.count overflows usize: rejected, not a panic.
+        let huge = GridAxis::new(0.0, 1.0, usize::MAX).unwrap();
+        assert!(matches!(
+            GridPattern::new(GridType::Uv, huge, x, vec![0.0; 4]),
+            Err(AntennaError::InvalidParameter { name: "gain_dbi", .. })
+        ));
     }
 
     #[test]

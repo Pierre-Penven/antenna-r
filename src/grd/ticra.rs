@@ -123,6 +123,16 @@ const MISSING: Complex = Complex::new(f64::NAN, f64::NAN);
 impl GrdFile {
     /// Parses an ASCII grid file.
     ///
+    /// ```
+    /// use antenna_r::{Direction, GainPattern, grd::ticra::GrdFile};
+    /// // One θ/φ set (IGRID 7) of 2 × 2 points, Ludwig-3 components (ICOMP 3).
+    /// let text = "beam\n++++\n1\n1 3 2 7\n0 0\n0 0 90 10\n2 2 0\n10 0 0 0\n10 0 0 0\n1 0 0 0\n1 0 0 0\n";
+    /// let file = GrdFile::parse(text).unwrap();
+    /// assert_eq!(file.sets.len(), 1);
+    /// let p = file.pattern(0).unwrap();
+    /// assert!((p.gain_dbi(Direction::BORESIGHT) - 20.0).abs() < 1e-12); // |F1|² = 100
+    /// ```
+    ///
     /// # Errors
     /// [`AntennaError::Parse`] for malformed or truncated input or counts
     /// beyond the limits; [`AntennaError::UnsupportedFormat`] for `KTYPE ≠ 1`
@@ -200,6 +210,18 @@ impl GrdFile {
     /// Samples any pattern on a grid and stores it as a single-set file with
     /// `F1 = √G` (co-polar, Ludwig-3) and `F2 = 0`. Points without a
     /// direction (outside the visible u/v disc) are zero fields.
+    ///
+    /// ```
+    /// use antenna_r::{CosineQ, Direction, GainPattern};
+    /// use antenna_r::grd::{GridAxis, GridType, ticra::GrdFile};
+    /// let element = CosineQ::new(2.0).unwrap();
+    /// let phi = GridAxis::new(0.0, 350.0, 36).unwrap();
+    /// let theta = GridAxis::new(0.0, 180.0, 37).unwrap();
+    /// let text = GrdFile::from_pattern(&element, GridType::ThetaPhi, phi, theta).to_grd_string();
+    /// let grid = GrdFile::parse(&text).unwrap().pattern(0).unwrap();
+    /// let node = Direction::from_theta_phi(30f64.to_radians(), 0.0);
+    /// assert!((grid.gain_dbi(node) - element.gain_dbi(node)).abs() < 1e-9); // exact at nodes
+    /// ```
     #[must_use]
     pub fn from_pattern<P: GainPattern + ?Sized>(pattern: &P, grid: GridType, x: GridAxis, y: GridAxis) -> Self {
         let mut f1 = Vec::with_capacity(x.count * y.count);

@@ -32,8 +32,8 @@
 //! errors. Cost per iteration: about `10 · samples · elements` complex
 //! exponentials (rows in parallel with the `parallel` feature).
 
-use crate::array::PhasedArray;
 use crate::array::excitation::{ExcitationLimits, quantise_phase};
+use crate::array::{PhasedArray, SteeringMode, wavenumber};
 use crate::direction::Direction;
 use crate::error::{AntennaError, Result, invalid};
 use crate::math::Complex;
@@ -107,7 +107,8 @@ pub struct Synthesis {
     pub max_violation_db: f64,
     /// `max_violation_db ≤ tolerance_db`.
     pub feasible: bool,
-    /// Largest violation after each iteration (dB).
+    /// Largest violation of the iterate entering each iteration (dB; the
+    /// first entry is the start).
     pub history_db: Vec<f64>,
 }
 
@@ -245,8 +246,12 @@ pub fn coverage_start<E: GainPattern>(array: &PhasedArray<E>, bounds: &[PatternB
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`] for no null, a non-finite direction,
-/// more nulls than radiating elements, nulls that cannot be met together
-/// (e.g. duplicates) or that would remove the whole excitation.
+/// as many nulls as radiating elements or more, nulls that cannot be met
+/// together (e.g. duplicates) or that would remove the whole excitation.
+///
+/// The nulls are exact for continuous phases. The array's phase
+/// quantisation is not applied here: with quantised phase shifters the
+/// nulls fill in, so check their depth on the quantised array.
 pub fn place_nulls<E: GainPattern>(array: &PhasedArray<E>, nulls: &[Direction]) -> Result<(Vec<f64>, Vec<f64>)> {
     let dirs: Vec<[f64; 3]> = nulls.iter().map(|d| [d.u(), d.v(), d.w()]).collect();
     let (amps, phases) = array.excitation();
@@ -268,7 +273,7 @@ fn check(bounds: &[PatternBound], options: &SynthesisOptions) -> Result<()> {
         Some(Level::Dbi(v) | Level::Coverage(v)) => v.is_finite(),
     };
     for b in bounds {
-        if b.direction.w().is_nan() {
+        if b.direction.is_nan() {
             return Err(invalid("bounds", "directions must be finite"));
         }
         if !finite(b.min) || !finite(b.max) {
@@ -299,11 +304,14 @@ struct Geometry {
     on: Vec<bool>,
     /// Phase quantisation of the array.
     phase_bits: Option<u8>,
+    /// Whether the steering phase goes through the phase shifters (and is
+    /// quantised with the offset): phase steering, not true time delay.
+    steer_by_phase: bool,
 }
 
 impl Geometry {
     fn of<E: GainPattern>(array: &PhasedArray<E>) -> Self {
-        let k0 = std::f64::consts::TAU * array.design_freq_hz() / rf_r::constants::SPEED_OF_LIGHT;
+        let k0 = wavenumber(array.design_freq_hz());
         Self {
             kpos: array
                 .positions()
@@ -313,6 +321,19 @@ impl Geometry {
             steer: array.steering_phases_rad(),
             on: array.failed().iter().map(|f| !f).collect(),
             phase_bits: array.phase_bits(),
+            steer_by_phase: array.steering().1 == SteeringMode::Phase,
+        }
+    }
+
+    /// Excitation phase offset of element `n` after the phase shifters:
+    /// with phase steering the total phase (offset + steering) is quantised,
+    /// with true time delay only the offset (as [`PhasedArray`] does).
+    fn quantised_offset(&self, n: usize, offset_rad: f64) -> f64 {
+        if self.steer_by_phase {
+            let s = self.steer[n];
+            quantise_phase(offset_rad + s, self.phase_bits) - s
+        } else {
+            quantise_phase(offset_rad, self.phase_bits)
         }
     }
 
@@ -614,18 +635,18 @@ impl Problem {
             .collect();
         // Radiating elements keep a tiny amplitude, so the limits never see an
         // all-zero excitation (a vanished one becomes uniform); the limits
-        // were validated by `check`, so `apply` cannot fail.
-        let amps = options.limits.apply(&amps).unwrap_or_default();
+        // were validated by `check`, so `apply` only fails on non-finite
+        // amplitudes, which are then kept as they are rather than dropped.
+        let amps = options.limits.apply(&amps).unwrap_or(amps);
         w.iter()
             .zip(&amps)
             .enumerate()
             .map(|(n, (c, a))| {
-                if !self.geo.on[n] {
-                    return Complex::ZERO;
+                if self.geo.on[n] {
+                    Complex::from_polar(*a, self.geo.quantised_offset(n, c.arg()))
+                } else {
+                    Complex::ZERO
                 }
-                let s = self.geo.steer[n];
-                let phase = quantise_phase(c.arg() + s, self.geo.phase_bits) - s;
-                Complex::from_polar(*a, phase)
             })
             .collect()
     }
