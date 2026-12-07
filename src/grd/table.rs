@@ -5,7 +5,8 @@
 //! whitespace; `#` starts a comment line; the first non-comment line may be
 //! a text header. Angles are in degrees, gains in dBi.
 
-use crate::error::{AntennaError, Result};
+use crate::error::{AntennaError, Result, invalid};
+use crate::grd::ticra::MAX_GRID_POINTS;
 use crate::grd::{GridAxis, GridPattern, GridType};
 
 /// Relative tolerance when checking that samples lie on a regular grid.
@@ -22,6 +23,9 @@ const REGULAR_TOLERANCE: f64 = 1e-6;
 /// assert!((g - 7.5).abs() < 1e-9);
 /// ```
 ///
+/// The input is treated as untrusted: the grid size is checked against the
+/// number of records (and [`MAX_GRID_POINTS`]) before anything is allocated.
+///
 /// # Errors
 /// [`AntennaError::Parse`] for malformed records; [`AntennaError::InvalidParameter`]
 /// when the samples do not form a complete regular grid.
@@ -29,28 +33,52 @@ pub fn parse_theta_phi_table(text: &str) -> Result<GridPattern> {
     let records = records::<3>(text)?;
     let thetas = regular_axis("theta", records.iter().map(|r| r[0]))?;
     let phis = regular_axis("phi", records.iter().map(|r| r[1]))?;
-    let mut gains = vec![f64::NAN; thetas.count * phis.count];
+    let grid = || format!("{} × {}", thetas.count, phis.count);
+    // A complete grid has at least one record per point, so a grid larger
+    // than the record count (e.g. samples along a diagonal) is incomplete:
+    // reject it before allocating `thetas × phis` values.
+    let points = thetas
+        .count
+        .checked_mul(phis.count)
+        .filter(|p| *p <= records.len() && *p <= MAX_GRID_POINTS);
+    let Some(points) = points else {
+        return Err(incomplete(records.len(), &grid()));
+    };
+    let mut gains = vec![f64::NAN; points];
     for r in &records {
         let i = index_on(&phis, r[1]);
         let j = index_on(&thetas, r[0]);
         gains[j * phis.count + i] = r[2];
     }
-    if gains.iter().any(|g| g.is_nan()) {
-        return Err(crate::error::invalid(
-            "table",
-            format!(
-                "{} records do not cover the {} × {} grid",
-                records.len(),
-                thetas.count,
-                phis.count
-            ),
-        ));
-    }
+    require_complete(&gains, records.len(), grid)?;
     GridPattern::new(GridType::ThetaPhi, phis, thetas, gains)
+}
+
+/// Rejects a grid with a point that no record filled. With fewer distinct
+/// values than points this also catches values so close together (below the
+/// regularity tolerance) that they round onto the same point: one record
+/// would silently replace another.
+fn require_complete(gains: &[f64], records: usize, grid: impl FnOnce() -> String) -> Result<()> {
+    if gains.iter().any(|g| g.is_nan()) {
+        Err(incomplete(records, &grid()))
+    } else {
+        Ok(())
+    }
+}
+
+fn incomplete(records: usize, grid: &str) -> AntennaError {
+    invalid("table", format!("{records} records do not cover the {grid} grid"))
 }
 
 /// Parses a rotationally symmetric cut of `θ_deg, gain_dBi` records on a
 /// regular θ grid (any order).
+///
+/// ```
+/// use antenna_r::{Direction, GainPattern, grd::table::parse_symmetric_cut};
+/// let cut = parse_symmetric_cut("theta_deg gain_dbi\n0 20\n2 14\n4 0\n").unwrap();
+/// let g = cut.gain_dbi(Direction::from_theta_phi(1f64.to_radians(), 2.0));
+/// assert!((g - 17.0).abs() < 1e-9); // any azimuth
+/// ```
 ///
 /// # Errors
 /// As [`parse_theta_phi_table`].
@@ -61,6 +89,7 @@ pub fn parse_symmetric_cut(text: &str) -> Result<GridPattern> {
     for r in &records {
         gains[index_on(&thetas, r[0])] = r[1];
     }
+    require_complete(&gains, records.len(), || format!("{}-sample", thetas.count))?;
     let phi = GridAxis::new(0.0, 0.0, 1)?;
     GridPattern::new(GridType::ThetaPhi, phi, thetas, gains)
 }
@@ -115,7 +144,7 @@ fn regular_axis(name: &'static str, values: impl Iterator<Item = f64>) -> Result
     let step = axis.step();
     let tol = REGULAR_TOLERANCE * step.max(1.0);
     if v.iter().enumerate().any(|(i, x)| (x - axis.value(i)).abs() > tol) {
-        return Err(crate::error::invalid(name, "values are not regularly spaced"));
+        return Err(invalid(name, "values are not regularly spaced"));
     }
     Ok(axis)
 }
@@ -134,6 +163,7 @@ mod tests {
     use crate::direction::Direction;
     use crate::math::assert_close;
     use crate::pattern::GainPattern;
+    use std::fmt::Write as _;
 
     #[test]
     fn table_accepts_any_order_separators_and_comments() {
@@ -157,14 +187,42 @@ mod tests {
     }
 
     #[test]
+    fn table_with_a_huge_sparse_grid_is_rejected_before_allocation() {
+        // 20 000 records on the diagonal of a regular 20 000 × 20 000 grid:
+        // 4·10⁸ points would be allocated if the size were not checked first.
+        let text = (0..20_000).fold(String::new(), |mut t, i| {
+            let _ = writeln!(t, "{i},{i},0"); // writing to a String cannot fail
+            t
+        });
+        assert!(matches!(
+            parse_theta_phi_table(&text),
+            Err(AntennaError::InvalidParameter { name: "table", .. })
+        ));
+    }
+
+    #[test]
+    fn table_with_duplicate_records_that_leave_a_gap_is_incomplete() {
+        // Four records for a 2 × 2 grid, but (10, 90) is missing.
+        assert!(matches!(
+            parse_theta_phi_table("0,0,1\n0,90,1\n10,0,1\n10,0,2\n"),
+            Err(AntennaError::InvalidParameter { name: "table", .. })
+        ));
+    }
+
+    #[test]
     fn table_reports_bad_lines() {
         assert!(matches!(
             parse_theta_phi_table("0,0,1\n0,x,1\n"),
             Err(AntennaError::Parse { line: 2, .. })
         ));
+        // A malformed first line is taken as the text header: no record left.
         assert!(matches!(
             parse_theta_phi_table("0,0,1,5\n"),
-            Err(AntennaError::Parse { .. })
+            Err(AntennaError::Parse { line: 2, .. })
+        ));
+        assert!(matches!(
+            parse_theta_phi_table("0,0,1\n0,90,1,5\n"),
+            Err(AntennaError::Parse { line: 2, .. })
         ));
         assert!(matches!(
             parse_theta_phi_table("header only\n# c\n"),
@@ -175,8 +233,8 @@ mod tests {
             Err(AntennaError::Parse { line: 1, .. })
         ));
         assert!(matches!(
-            parse_symmetric_cut("0,inf\n"),
-            Err(AntennaError::Parse { .. })
+            parse_symmetric_cut("0,10\n1,inf\n"),
+            Err(AntennaError::Parse { line: 2, .. })
         ));
     }
 
@@ -190,5 +248,16 @@ mod tests {
         // Single-sample cut: a constant pattern at θ = 0 only.
         let single = parse_symmetric_cut("0 5\n").unwrap();
         assert_eq!(single.gain_dbi(Direction::BORESIGHT), 5.0);
+    }
+
+    #[test]
+    fn symmetric_cut_rejects_samples_that_round_onto_one_grid_point() {
+        // 1e-8° lies within the regularity tolerance of θ = 0, so it used to
+        // overwrite the 10 dBi boresight sample and leave a gap.
+        let err = parse_symmetric_cut("0 10\n1e-8 9\n3e-7 8\n").unwrap_err();
+        assert!(
+            matches!(&err, AntennaError::InvalidParameter { name: "table", reason } if reason.contains("3-sample")),
+            "{err:?}"
+        );
     }
 }

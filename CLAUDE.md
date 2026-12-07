@@ -182,10 +182,15 @@ make msrv                                                 # cargo +1.88 check --
   later without breaking the API (§9).
 
 ### 3.4 API style
-- Constructors validate and return `Result<_, AntennaError>`; evaluation
-  methods take plain `f64`/`Direction`, are `#[inline]` + `#[must_use]`,
-  never allocate, never panic on finite input.
+- Constructors validate and return `Result<_, AntennaError>`, including
+  parameter *combinations* that would break the contract below (e.g. an
+  ITU-R peak gain below its own envelope); evaluation methods take plain
+  `f64`/`Direction`, are `#[inline]` + `#[must_use]`, never allocate, never
+  panic and never return `NaN` on finite input, and never exceed
+  `peak_gain_dbi` (an upper bound only where documented: arrays).
 - Non-finite directions propagate `NaN` (documented), they do not panic.
+  Guard with `Direction::is_nan()` before any `f64::max` floor clamp
+  (`max` turns `NaN` into the floor).
 - Builders for models with many parameters (phased arrays, steering limits).
 - No `unwrap()`/`expect()` outside tests. Batch functions document
   `# Panics` for slice-length mismatch.
@@ -204,7 +209,7 @@ IDs are stable. Reference them in tests and commits (e.g. `ANT-PAR-04`).
 | ANT-CORE-01 | `Direction`: `Copy` unit vector in the antenna frame with constructors `from_theta_phi`, `from_uv` (front or back hemisphere), `from_vec3`, `from_az_el` / `from_el_az` (documented conventions), `from_tilts`; accessors for θ, φ, u, v, w. Lossless conversion to/from `geometry_r::ScanAngles`. |
 | ANT-CORE-02 | `GainPattern` trait (object-safe, `Send + Sync`): `gain_dbi(&self, dir: Direction) -> f64`, `peak_gain_dbi(&self) -> f64`, and provided `gain_dbi_batch(&self, dirs: &[Direction], out: &mut [f64])`. Frequency is fixed at construction (no `frequency_hz` on the trait, ADR 0002); `PhasedArray::gain_dbi_at` covers wideband evaluation. Blanket impls for `&P`, `Box<P>`, `Arc<P>`. |
 | ANT-CORE-03 | Static dispatch path: `AnyPattern` enum over all built-in models, implementing `GainPattern`, for callers who want to avoid `dyn`. Generic wrappers (`Steered<P>`, `PhasedArray<E>`) are generic over `P: GainPattern`. |
-| ANT-CORE-04 | `AntennaError` (thiserror): `InvalidParameter { name, reason }`, `Parse { line, reason }`, `UnsupportedFormat`, `OutOfRange`, `Io` (only in `std::io` adapters). Tests assert specific variants. |
+| ANT-CORE-04 | `AntennaError` (thiserror): `InvalidParameter { name, reason }`, `Parse { line, reason }`, `UnsupportedFormat`, `OutOfRange`, `Geometry` (wraps `geometry_r` errors in `frames`). No `Io` variant: parsers take `&str`. Tests assert specific variants. |
 | ANT-CORE-05 | Pattern analysis utilities (any `GainPattern`): principal and arbitrary-φ cuts, gain map on a θ/φ or u/v grid (into caller buffers), numerical −3 dB / −10 dB beamwidth search, first-null and peak-sidelobe search on a cut. |
 | ANT-CORE-06 | Numerical **directivity integration** over the sphere (`∫ G dΩ / 4π`), with a documented quadrature (Gauss–Legendre in θ, uniform in φ). Used to verify normalisation of every model and to normalise GRD data and arrays on demand. Isotropic → 0 dBi within 0.01 dB. |
 | ANT-CORE-07 | `Isotropic { gain_dbi }` and `CosineQ { q, peak_gain_dbi }` (cos^q θ element, peak set by `2(q+1)` when not given) reference patterns. |
@@ -215,7 +220,7 @@ Peak gain uses `rf_r::antenna::parabolic_gain_dbi(D, f, η)`.
 | ID | Requirement |
 |----|-------------|
 | ANT-PAR-01 | **Uniform circular aperture**: `G(θ) = G0 · [2 J1(x)/x]²`, `x = π D sinθ / λ`. Exact peak at θ = 0 (limit, no 0/0). |
-| ANT-PAR-02 | **Tapered circular aperture**: parabolic-on-pedestal taper `(1 − (r/a)²)^n` with edge taper `C` (pedestal), n ∈ {0, 1, 2}; closed form via `Λ_n` functions. Aperture (taper) efficiency computed, combined with a user spill-over/ohmic efficiency. |
+| ANT-PAR-02 | **Tapered circular aperture**: parabolic-on-pedestal taper `(1 − (r/a)²)^n` with edge taper `C` (pedestal), n ∈ {1, 2} (n = 0 is `UniformAperture`); closed form via `Λ_n` functions. Aperture (taper) efficiency computed, combined with a user spill-over/ohmic efficiency. |
 | ANT-PAR-03 | **Gaussian main beam**: `G = Gmax − 12 (θ/θ3dB)²` with a sidelobe floor; θ3dB from the user or from `k·λ/D` (k configurable, default 70°). |
 | ANT-PAR-04 | **ITU-R reference patterns / envelopes** (one type each, parameters as in the recommendation, peak gain from D/λ or given), transcribed from the **latest edition in force** (checked on itu.int, 2026-11): **S.465-6** (Notes 4, 5), **S.580-6**, **S.1428-1**, **F.699-9**, **F.1245-3** (average + Annex 1 generalised), **S.672-4** recommends 1 (LN −20/−25), **S.1528-1** (recommends 1.2, 1.3 MEO/LEO, 1.4 Taylor), **BO.1213-1**, **BO.1295-0**, and **RR Appendices 30/30A** Edition 2024 (APS30: AP30 Annex 5 Figs. 7, 8, 9, 10, 11A/B, 13; AP30A Annex 3 Figs. A, B, C). Co/cross-polar components via `PolarComponent` where the text defines both. Below φmin, where S.465/S.580 define nothing, the RR App. 7 parabola floored at the envelope value is used (documented crate choice). Not modelled: S.672-4 recommends 2 (shaped beams, needs the coverage contour). Never transcribe from memory; test at and around each breakpoint and against the worked examples of the texts. |
 | ANT-PAR-05 | **Elliptical beams**: `GaussianBeam::elliptical` and `ItuS672::elliptical` use an effective beamwidth per plane φ (ellipse with major/minor axes and orientation). No generic elliptical wrapper. |
@@ -234,7 +239,7 @@ and `ICOMP` definitions quoted in `grd/ticra.rs` and ADR 0003). Confirm other
 | ANT-GRD-03 | Field components (`ICOMP`): linear θ/φ (1), RHCP/LHCP (2), linear co/cx Ludwig-3 (3) at minimum; total gain = `|E1|² + |E2|²`. Keep both components for later co/cross-polar support. Field normalisation follows GRASP (`10·log10|E|²` = dBi when power-normalised to 4π); document and allow a user offset or **re-normalisation by directivity integration** (ANT-CORE-06). |
 | ANT-GRD-04 | Build a `GridPattern` from the parsed set: precompute gain (dB) on the grid, bilinear interpolation in grid coordinates, interpolation done in dB by default (configurable: dB or linear power). Optional bicubic later. Constant-time cell lookup (regular grid), no allocation at evaluation. |
 | ANT-GRD-05 | Outside the grid: configurable policy `Floor(dBi)` (default: grid minimum), `Clamp` (nearest edge), or `NaN`. Periodicity in φ / azimuth is handled (no seam at 0/2π). |
-| ANT-GRD-06 | Robust parsing of untrusted files: no panics on malformed input, explicit size limits (NX·NY·NSET), line numbers in `AntennaError::Parse`, Fortran-style numbers (`1.0D+01`, missing exponent letter). Fuzz-style tests on truncated/garbled files. |
+| ANT-GRD-06 | Robust parsing of untrusted files: no panics on malformed input, explicit size limits (NX·NY·NSET, and declared points proportional to the input length), line numbers in `AntennaError::Parse`, Fortran-style numbers (`1.0D+01`, missing exponent letter). Fuzz-style tests on truncated/garbled files (`tests/untrusted_input.rs`). |
 | ANT-GRD-07 | Writer: export any `GainPattern` to a GRD grid (θ/φ or u/v) so round-trip tests and external tools can consume crate patterns. |
 | ANT-GRD-08 | Simple tabular input as a second source: CSV of (θ_deg, φ_deg, gain_dBi) on a regular grid, and 1-D cuts (θ, gain) assumed rotationally symmetric. Same `GridPattern` result. |
 
@@ -267,7 +272,7 @@ ANT-CORE-06 as an option.
 | ANT-PAA-06 | Impairments: element failures (mask), random amplitude/phase errors from a seeded RNG supplied by the caller (no global RNG, no new dependency: accept pre-generated error vectors). |
 | ANT-PAA-07 | Analysis helpers: grating-lobe check for a lattice/spacing/scan range (visible-space test of `û₀ + λ·lattice reciprocal`), scan loss vs. angle, broadside directivity estimate `4πA/λ²`. |
 | ANT-PAA-08 | Multiple simultaneous beams: `MultiBeamArray` sharing positions, one weight set per beam; evaluate one beam or all beams per direction. |
-| ANT-PAA-09 | Performance: precompute `k·r_n` once per frequency; inner loop is a branch-free `sin_cos` accumulation over contiguous `x, y, z, w_re, w_im` arrays (SoA layout); batch over directions; `parallel` feature parallelises over directions. Benched in `benches/antenna_bench.rs` (1024 elements). Done: branch-free `math::branch_free_sin_cos` in four lanes, about 3 ns per element (ADR 0008, 2026-11-19). The separable fast path (`AF = AF_x · AF_y`) moved to the roadmap. |
+| ANT-PAA-09 | Performance: precompute `k·r_n` once per frequency; inner loop is a branch-free `sin_cos` accumulation over contiguous `x, y, z, w_re, w_im` arrays (SoA layout); batch over directions; `parallel` feature parallelises over directions. Benched in `benches/antenna_bench.rs` (1024 elements). Done: branch-free `math::branch_free_sin_cos` in four lanes, about 3 ns per element (ADR 0008, 2026-11-19). Separable fast path (`AF = AF_x · AF_y`) and a 2D table for any planar array: `array::kernel`. |
 
 ### 4.6 Integration with geometry — `frames`
 | ID | Requirement |
@@ -295,7 +300,7 @@ ANT-CORE-06 as an option.
 src/
   lib.rs           crate docs, module list, prelude, ReadmeDoctests
   error.rs         AntennaError, Result
-  math.rs          private Complex, bessel_j0/j1, quadrature, interpolation
+  math.rs          Complex (public: array factors, GRD fields), bessel_jn, lambda_n, Gauss–Legendre, Chebyshev
   direction.rs     Direction, grid conventions (θφ, uv, az/el, el/az, tilts), ScanAngles interop
   pattern.rs       GainPattern trait, AnyPattern, Isotropic, CosineQ
   analysis.rs      cuts, gain maps, beamwidth / null / sidelobe search, directivity integration
@@ -315,11 +320,13 @@ src/
     taper.rs       uniform, cosine-on-pedestal, Taylor, Chebyshev, separable, power efficiency
     grating.rs     grating-lobe prediction
     excitation.rs  hardware limits: phase-only, attenuator range / bits, phase quantisation
-    synthesis.rs   pattern synthesis (alternating projections), closed-form nulls
+    synthesis.rs   pattern synthesis (alternating projections), closed-form nulls (tests in synthesis/tests.rs)
+    kernel.rs      shift-invariant gain of planar arrays: separable 1D tables or a 2D table
   frames.rs        SatelliteFrame / LocalFrame integration
   batch.rs         par::* (feature `parallel`)
 benches/           criterion benches per family
-tests/             integration scenarios (§7)
+tests/             scenarios.rs (end-to-end), contract.rs (GainPattern contract on every model, §7),
+                   untrusted_input.rs (truncated / garbled GRD and CSV files)
 examples/          dish_pattern.rs, grd_lookup.rs, steered_dish.rs, phased_array_scan.rs
 docs/              arc42/, c4/, technical-design.md, adr/
 ```
@@ -363,6 +370,11 @@ ADRs (in `docs/adr/`):
     nodes; bilinear midpoint check; every IGRID/ICOMP combination supported.
 - Property-style checks: `Direction` conversions round-trip through every
   convention and through `ScanAngles`; batch == scalar; `parallel` == serial.
+- Contract test (`tests/contract.rs`): every built-in model, plus steered
+  and array composites, over the whole sphere (fine near boresight): NaN in →
+  NaN out, finite in → not NaN and ≤ `peak_gain_dbi`, continuous at
+  φ = 0/2π, batch == scalar. Add every new model (and its edge-parameter
+  variants) to it.
 
 ---
 

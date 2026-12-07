@@ -53,7 +53,7 @@ See the [C4 container](../c4/2-containers.md) and [component](../c4/3-components
 | `parabolic::itu` | ITU-R S.465, S.580, S.1428, F.699, F.1245, S.672, S.1528, BO.1213, BO.1295 and RR Appendix 30/30A patterns |
 | `grd` | `GridPattern`, `GridType`, `GridAxis`; `ticra` reader/writer; `table` CSV and cuts |
 | `steer` | `Steered<P>`, `Mount`, limits, `ScanLoss`, pointing error |
-| `array` | `PhasedArray<E>`, `MultiBeamArray`; `lattice`, `taper`, `grating` |
+| `array` | `PhasedArray<E>`, `MultiBeamArray`; `lattice`, `taper`, `grating`, `excitation` (hardware limits), `synthesis` (alternating projections, nulls), `kernel` (shift-invariant fast gain) |
 | `frames` | gain towards ECEF targets from satellite or ground frames |
 | `analysis` | cuts, gain maps, beamwidths, nulls, side lobes, power integration |
 | `math` | `Complex`, Bessel `J_n`, `Λ_n`, Gauss–Legendre, Chebyshev |

@@ -11,7 +11,7 @@
 
 use super::{BeamEllipse, PolarComponent, bss::bo1295_relative_db, off_axis_deg, plane_rad};
 use crate::direction::Direction;
-use crate::error::{Result, invalid, require_finite};
+use crate::error::{Result, invalid, require_finite, require_positive};
 use crate::pattern::GainPattern;
 
 /// Largest full beamwidth accepted (degrees).
@@ -72,9 +72,10 @@ impl Ap30EarthReceive {
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-    /// for a non-finite gain or a beamwidth outside `(0, 180°)`.
+    /// for a non-positive or non-finite gain (Curve C is `−Gm` below the
+    /// peak) or a beamwidth outside `(0, 180°)`.
     pub fn new(peak_gain_dbi: f64, beamwidth_rad: f64, kind: Ap30EarthKind, component: PolarComponent) -> Result<Self> {
-        let peak = require_finite("peak_gain_dbi", peak_gain_dbi)?;
+        let peak = require_positive("peak_gain_dbi", peak_gain_dbi)?;
         let phi0_deg = beamwidth_rad.to_degrees();
         if !(phi0_deg > 0.0 && phi0_deg < MAX_BEAMWIDTH_DEG) {
             return Err(invalid(
@@ -118,6 +119,9 @@ impl Ap30EarthReceive {
     }
 }
 
+/// `x = φ/φ0` where Curve B of Figs. 7 and 8 peaks (end of its rising part).
+const EARTH_CROSS_POLAR_PEAK_X: f64 = 0.44;
+
 /// Fig. 7 Curve A.
 fn fig7_individual_co_db(x: f64) -> f64 {
     if x <= 0.25 {
@@ -148,7 +152,7 @@ fn fig7_community_co_db(x: f64) -> f64 {
 fn fig7_cross_db(x: f64, co: f64) -> f64 {
     if x <= 0.25 {
         -25.0
-    } else if x <= 0.44 {
+    } else if x <= EARTH_CROSS_POLAR_PEAK_X {
         -(30.0 + 40.0 * (1.0 - x).log10())
     } else if x <= 1.4 {
         -20.0
@@ -185,7 +189,7 @@ fn fig8_co_db(x: f64) -> f64 {
 fn fig8_cross_db(x: f64, co: f64) -> f64 {
     if x <= 0.25 {
         -25.0
-    } else if x <= 0.44 {
+    } else if x <= EARTH_CROSS_POLAR_PEAK_X {
         -(30.0 + 40.0 * (1.0 - x).log10())
     } else if x <= 1.28 {
         -20.0
@@ -202,11 +206,12 @@ impl GainPattern for Ap30EarthReceive {
         self.gain_at_deg(off_axis_deg(dir))
     }
     /// Maximum of the selected component: the on-axis gain (co-polar) or
-    /// 20 dB below it (cross-polar).
+    /// the top of Curve B (cross-polar), `−(30 + 40 log(1 − 0.44)) = −19.93`
+    /// dB at `x = 0.44`, just above its −20 dB plateau.
     fn peak_gain_dbi(&self) -> f64 {
         match self.component {
             PolarComponent::CoPolar => self.peak_gain_dbi,
-            PolarComponent::CrossPolar => self.peak_gain_dbi - 20.0,
+            PolarComponent::CrossPolar => self.peak_gain_dbi + fig7_cross_db(EARTH_CROSS_POLAR_PEAK_X, 0.0),
         }
     }
 }
@@ -235,13 +240,18 @@ pub enum Ap30SatelliteKind {
     ReceiveWrc97,
 }
 
+/// Beamlet beamwidth `Bmin` of the Regions 1 and 3 fast roll-off patterns (degrees).
+const BEAMLET_REGIONS_1_AND_3_DEG: f64 = 0.6;
+/// Beamlet beamwidth `Bmin` of the Region 2 fast roll-off pattern (degrees).
+const BEAMLET_REGION_2_DEG: f64 = 0.8;
+
 impl Ap30SatelliteKind {
     /// Beamlet half-power beamwidth `Bmin` (degrees) of the fast roll-off
     /// patterns.
     fn beamlet_deg(self) -> Option<f64> {
         match self {
-            Self::FastRollOffRegions1And3 | Self::ImprovedFastRollOffRegions1And3 => Some(0.6),
-            Self::FastRollOffRegion2 => Some(0.8),
+            Self::FastRollOffRegions1And3 | Self::ImprovedFastRollOffRegions1And3 => Some(BEAMLET_REGIONS_1_AND_3_DEG),
+            Self::FastRollOffRegion2 => Some(BEAMLET_REGION_2_DEG),
             _ => None,
         }
     }
@@ -318,7 +328,8 @@ impl Ap30Satellite {
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-    /// for a non-finite gain or orientation, beamwidths outside `(0, 180°)`,
+    /// for a non-positive or non-finite gain, a non-finite orientation,
+    /// beamwidths outside `(0, 180°)`,
     /// a minor beamwidth larger than the major one, or (fast roll-off
     /// patterns) a minor beamwidth below the beamlet beamwidth.
     pub fn elliptical(
@@ -329,7 +340,7 @@ impl Ap30Satellite {
         kind: Ap30SatelliteKind,
         component: PolarComponent,
     ) -> Result<Self> {
-        let peak = require_finite("peak_gain_dbi", peak_gain_dbi)?;
+        let peak = require_positive("peak_gain_dbi", peak_gain_dbi)?;
         let beamwidth = BeamEllipse::new(
             ("major_beamwidth_rad", "minor_beamwidth_rad"),
             major_beamwidth_rad,
@@ -366,8 +377,8 @@ impl Ap30Satellite {
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
     /// for non-positive beamwidths.
     pub fn peak_gain_from_beamwidths_dbi(major_beamwidth_rad: f64, minor_beamwidth_rad: f64) -> Result<f64> {
-        let a = crate::error::require_positive("major_beamwidth_rad", major_beamwidth_rad)?.to_degrees();
-        let b = crate::error::require_positive("minor_beamwidth_rad", minor_beamwidth_rad)?.to_degrees();
+        let a = require_positive("major_beamwidth_rad", major_beamwidth_rad)?.to_degrees();
+        let b = require_positive("minor_beamwidth_rad", minor_beamwidth_rad)?.to_degrees();
         Ok(rf_r::db::to_db(AP30_GAIN_BEAMWIDTH_PRODUCT / (a * b)))
     }
 
@@ -378,10 +389,11 @@ impl Ap30Satellite {
     }
 
     /// Relative gain (dB, ≤ 0) at off-axis angle `phi_deg` in a plane where
-    /// the beamwidth is `phi0_deg`, Curve C included.
+    /// the beamwidth is `phi0_deg`, Curve C included. `NaN` when `phi0_deg`
+    /// is not positive or an angle is `NaN`.
     #[must_use]
     pub fn relative_gain_db(&self, phi_deg: f64, phi0_deg: f64) -> f64 {
-        if phi_deg.is_nan() {
+        if phi_deg.is_nan() || phi0_deg.is_nan() || phi0_deg <= 0.0 {
             return f64::NAN;
         }
         let x = phi_deg / phi0_deg;
@@ -400,13 +412,14 @@ impl Ap30Satellite {
     }
 
     fn co_polar_db(&self, x: f64, phi0_deg: f64) -> f64 {
+        let fast_roll_off = |bmin_deg: f64| fast_roll_off_co_db(x, bmin_deg / phi0_deg);
         match self.kind {
             Ap30SatelliteKind::TransmitRegions1And3 => fig9_co_db(x),
             Ap30SatelliteKind::TransmitRegion2 => fig10_co_db(x),
-            Ap30SatelliteKind::FastRollOffRegions1And3 => fast_roll_off_co_db(x, 0.6 / phi0_deg),
-            Ap30SatelliteKind::FastRollOffRegion2 => fast_roll_off_co_db(x, 0.8 / phi0_deg),
+            Ap30SatelliteKind::FastRollOffRegions1And3 => fast_roll_off(BEAMLET_REGIONS_1_AND_3_DEG),
+            Ap30SatelliteKind::FastRollOffRegion2 => fast_roll_off(BEAMLET_REGION_2_DEG),
             Ap30SatelliteKind::ImprovedFastRollOffRegions1And3 => {
-                fast_roll_off_co_db(x, 0.6 / phi0_deg).min(fig9_co_db(x))
+                fast_roll_off(BEAMLET_REGIONS_1_AND_3_DEG).min(fig9_co_db(x))
             }
             Ap30SatelliteKind::ReceiveOrb88 | Ap30SatelliteKind::ReceiveWrc97 => receive_co_db(x),
         }
@@ -674,7 +687,8 @@ mod tests {
         // Meets the co-polar curve near x = 7.24, then follows it.
         assert_close(p.relative_gain_db(2.0 * 8.0), -(8.5 + 25.0 * 8f64.log10()), 1e-12);
         assert_eq!(p.relative_gain_db(30.0), -33.0);
-        assert_eq!(p.peak_gain_dbi(), 17.0);
+        // Curve B tops out at x = 0.44, 0.07 dB above its −20 dB plateau.
+        assert_close(p.peak_gain_dbi(), 37.0 - (30.0 + 40.0 * 0.56f64.log10()), 1e-12);
         let community = earth(Ap30EarthKind::Regions1And3Community, PolarComponent::CrossPolar);
         assert_eq!(community.relative_gain_db(6.0), -30.0);
     }
@@ -719,7 +733,30 @@ mod tests {
                 })
             ));
         }
-        assert!(Ap30EarthReceive::new(f64::NAN, 0.03, Ap30EarthKind::Region2, PolarComponent::CoPolar).is_err());
+        for peak in [f64::NAN, 0.0, -3.0] {
+            assert!(matches!(
+                Ap30EarthReceive::new(peak, 0.03, Ap30EarthKind::Region2, PolarComponent::CoPolar),
+                Err(AntennaError::InvalidParameter {
+                    name: "peak_gain_dbi",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn earth_cross_polar_peak_is_the_maximum_of_curve_b() {
+        for kind in [
+            Ap30EarthKind::Regions1And3Individual,
+            Ap30EarthKind::Regions1And3Community,
+            Ap30EarthKind::Region2,
+        ] {
+            let p = earth(kind, PolarComponent::CrossPolar);
+            let max = (0..=20_000)
+                .map(|i| p.gain_at_deg(f64::from(i) * 1e-3))
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert_close(max, p.peak_gain_dbi(), 1e-9);
+        }
     }
 
     fn sat(kind: Ap30SatelliteKind, component: PolarComponent) -> Ap30Satellite {
@@ -855,8 +892,20 @@ mod tests {
         assert_close(along_minor, 37.0, 1e-9);
         let g = Ap30Satellite::peak_gain_from_beamwidths_dbi(2.0 * deg, deg).unwrap();
         assert_close(g, 10.0 * (27_843.0f64 / 2.0).log10(), 1e-12);
-        assert!(Ap30Satellite::peak_gain_from_beamwidths_dbi(0.0, deg).is_err());
-        assert!(Ap30Satellite::peak_gain_from_beamwidths_dbi(deg, -deg).is_err());
+        assert!(matches!(
+            Ap30Satellite::peak_gain_from_beamwidths_dbi(0.0, deg),
+            Err(AntennaError::InvalidParameter {
+                name: "major_beamwidth_rad",
+                ..
+            })
+        ));
+        assert!(matches!(
+            Ap30Satellite::peak_gain_from_beamwidths_dbi(deg, -deg),
+            Err(AntennaError::InvalidParameter {
+                name: "minor_beamwidth_rad",
+                ..
+            })
+        ));
         // Low on-axis gain: cross-polar peak limited by Curve C.
         let low = Ap30Satellite::circular(
             20.0,
@@ -872,7 +921,20 @@ mod tests {
     fn satellite_validation() {
         let deg = 1f64.to_radians();
         let kind = Ap30SatelliteKind::TransmitRegion2;
-        assert!(Ap30Satellite::circular(f64::NAN, deg, kind, PolarComponent::CoPolar).is_err());
+        // Curve C is −Gm below the peak: a non-positive Gm would lift the floor above it.
+        for peak in [f64::NAN, 0.0, -3.0] {
+            assert!(matches!(
+                Ap30Satellite::circular(peak, deg, kind, PolarComponent::CoPolar),
+                Err(AntennaError::InvalidParameter {
+                    name: "peak_gain_dbi",
+                    ..
+                })
+            ));
+        }
+        let p = Ap30Satellite::circular(40.0, deg, kind, PolarComponent::CoPolar).unwrap();
+        assert!(p.relative_gain_db(1.0, 0.0).is_nan());
+        assert!(p.relative_gain_db(1.0, -1.0).is_nan());
+        assert!(p.gain_at_deg(f64::NAN, 1.0).is_nan());
         assert!(matches!(
             Ap30Satellite::circular(40.0, 0.0, kind, PolarComponent::CoPolar),
             Err(AntennaError::InvalidParameter {
@@ -892,15 +954,18 @@ mod tests {
                 ..
             })
         ));
-        assert!(
+        assert!(matches!(
             Ap30Satellite::circular(
                 40.0,
                 0.7 * deg,
                 Ap30SatelliteKind::FastRollOffRegion2,
                 PolarComponent::CoPolar
-            )
-            .is_err()
-        );
+            ),
+            Err(AntennaError::InvalidParameter {
+                name: "minor_beamwidth_rad",
+                ..
+            })
+        ));
     }
 
     #[test]

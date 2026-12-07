@@ -11,14 +11,14 @@ decisions in [docs/adr](adr/).
 
 | Module | Main items | Depends on |
 |---|---|---|
-| `direction` | `Direction` (`from_theta_phi`, `from_uv`, `from_uv_back`, `from_vec3`, `from_tilts`, `from_el_over_az`, `from_el_and_az`, `from_az_over_el`, inverses, `ScanAngles` interop) | `geometry_r::math`, `geometry_r::satellite` |
+| `direction` | `Direction` (`from_theta_phi`, `from_uv`, `from_uv_back`, `from_vec3`, `from_tilts`, `from_el_over_az`, `from_el_and_az`, `from_az_over_el`, inverses, `is_nan`, `ScanAngles` interop) | `geometry_r::math`, `geometry_r::satellite` |
 | `pattern` | `GainPattern`, `AnyPattern`, `Isotropic`, `CosineQ`, `DEFAULT_FLOOR_DBI` | `rf-r::db` |
 | `parabolic` | `UniformAperture`, `TaperedAperture`, `GaussianBeam` | `math`, `rf-r::antenna`, `rf-r::fspl` |
-| `parabolic::itu` | `ItuS465` (+ `S465Variant`), `ItuS580`, `ItuS1428`, `ItuF699`, `ItuF1245` (+ `F1245Model`), `ItuS672` (+ `S672SideLobe`), `ItuS1528` (+ `S1528SideLobe`), `ItuS1528Ngso` (+ `S1528Orbit`), `ItuS1528Taylor`, `ItuBo1213`, `ItuBo1295`, `Ap30EarthReceive` (+ `Ap30EarthKind`), `Ap30Satellite` (+ `Ap30SatelliteKind`), `Ap30aEarthTransmit` (+ `Ap30aPlan`), `PolarComponent` | `math`, `rf-r::db` |
+| `parabolic::itu` | `ItuS465` (+ `S465Variant`), `ItuS580`, `ItuS1428`, `ItuF699`, `ItuF1245` (+ `F1245Model`), `ItuS672` (+ `S672SideLobe`), `ItuS1528` (+ `S1528SideLobe`), `ItuS1528Ngso` (+ `S1528Orbit`), `ItuS1528Taylor` (+ `S1528_TAYLOR_MAX_LOBES`), `ItuBo1213`, `ItuBo1295`, `Ap30EarthReceive` (+ `Ap30EarthKind`), `Ap30Satellite` (+ `Ap30SatelliteKind`), `Ap30aEarthTransmit` (+ `Ap30aPlan`), `PolarComponent` | `math`, `rf-r::db` |
 | `grd` | `GridPattern`, `GridAxis`, `GridType`, `Interpolation`, `OutOfGrid` | `analysis` |
 | `grd::ticra` | `GrdFile`, `GrdSet`, `FieldComponents`, `MAX_GRID_POINTS`, `MAX_SETS` | `grd`, `math` |
 | `grd::table` | `parse_theta_phi_table`, `parse_symmetric_cut` | `grd` |
-| `steer` | `Steered<P>`, `Mount`, `AxisRange`, `SteeringLimits`, `ScanLoss`, `pointing_loss_db` | `geometry_r::math` |
+| `steer` | `Steered<P>`, `Mount`, `AxisRange` (private fields, always valid), `SteeringLimits`, `ScanLoss`, `pointing_loss_db` | `geometry_r::math` |
 | `array` | `PhasedArray<E>` (incl. `with_excitation`, `power_efficiency`), `MultiBeamArray<E>`, `SteeringMode` | `math`, `rf-r` |
 | `array::excitation` | `ExcitationLimits` (phase-only, attenuator range / bits), `quantise_phase` | — |
 | `array::synthesis` | `synthesize` (alternating projections over `PatternBound`s, fixed or maximised coverage level), `place_nulls` (closed-form minimum-change nulls), `coverage_start` (matched start for wide coverages), `SynthesisOptions`, `Synthesis` | `array::excitation`, `math`, `rayon` (feature `parallel`) |
@@ -77,7 +77,14 @@ samples must form a complete regular grid.
 
 ## 5. Key flows
 
-- **Evaluate a pattern**: `Direction` → model closed form → floor. `NaN` in, `NaN` out.
+- **Evaluate a pattern**: `Direction` → model closed form → floor. `NaN` in, `NaN` out: every
+  model checks `Direction::is_nan` before clamping to its floor, because `f64::max` would turn a
+  `NaN` gain into the floor. The contract (no `NaN` for finite input, no gain above
+  `peak_gain_dbi`, `NaN` for non-finite input, batch equal to scalar) is checked on every model by
+  `tests/contract.rs`.
+- **Constructor validation**: parameters are checked one by one *and* in combination where a
+  combination would break the contract (e.g. an ITU-R peak gain below the envelope at `φmin`, a
+  `D/λ` so small that the first side lobe passes the far angle, a BO.1213 constant `C ≥ 0`).
 - **Steered evaluation**: `d_ant = Rᵀ d_mount` → optional scan-plane compression
   (`a ← a·cos θs` along the scan plane) → inner pattern → `+ 10 n log10(cos θs)`.
 - **Array evaluation**: `Σ a_n exp(j(k r_n·û + ψ_n − k_TTD r_n·û0))` → `|AF|²/Σa²` → plus element gain → floor.
@@ -109,9 +116,25 @@ Library: no logging, metrics or health checks. Failure modes are returned as `An
 ## 9. Security
 
 Pattern files are untrusted input. The GRD parser bounds the total number of points
-(`MAX_GRID_POINTS` = 2²⁴) and sets (`MAX_SETS` = 4096), rejects non-finite numbers and
-out-of-range counts, and never indexes with unchecked file values. `unsafe` is forbidden.
-`cargo audit` runs in CI; Dependabot watches dependencies.
+(`MAX_GRID_POINTS` = 2²⁴) and sets (`MAX_SETS` = 4096), and also ties the points to the input
+length (one per `MIN_BYTES_PER_POINT` = 2 bytes, at least `MIN_POINT_BUDGET` = 4096), so a few
+header lines cannot make it allocate a huge grid: memory stays proportional to the input. It
+rejects non-finite numbers and out-of-range counts, and never indexes with unchecked file values.
+The CSV reader checks the grid size against the record count and `MAX_GRID_POINTS` before
+allocating (a few records on the diagonal of a huge regular grid are rejected, not allocated), and
+rejects tables and cuts in which a grid point has no record (records that round onto the same
+point would otherwise replace each other silently). The GRD writer cannot be steered by its
+input: header lines that would end the header are escaped and non-finite fields are written as
+zero. `tests/untrusted_input.rs` feeds every truncation and thousands of garbled variants of
+valid files to the readers.
+
+Sizes computed from caller values (grid point counts, kernel table samples, lattice elements,
+grating-lobe orders, peak-search grids) use checked or floating-point arithmetic against a cap
+(`MAX_TABLE_SAMPLES`, `lattice::MAX_ELEMENTS`, `grating::MAX_SPACING_WAVELENGTHS`,
+`analysis::MAX_PEAK_SEARCH_POINTS`), so no finite input overflows, allocates without bound or
+starts an endless loop. Counts the caller gives directly (`samples`, `n_phi`, Gauss–Legendre
+nodes) are taken as the amount of work asked for. `unsafe` is forbidden. `cargo audit` runs in
+CI; Dependabot watches dependencies.
 
 ## 10. Known limitations
 
@@ -120,5 +143,8 @@ out-of-range counts, and never indexes with unchecked file values. `unsafe` is f
 - GRD `ICOMP` 5–9 and `IGRID` 2, 3, 8+ are unsupported; only total power is computed (no
   co/cross-polar split yet).
 - Analytic apertures are front-hemisphere models (back hemisphere = floor).
-- No separable fast path for rectangular arrays; no circular Taylor taper; no mutual coupling.
+- No circular Taylor taper; no mutual coupling. The separable fast path exists as
+  `array::kernel` (planar arrays without phase quantisation).
+- `PhasedArray::peak_gain_dbi` is an upper bound (coherent sum at the element peak), not the
+  pattern maximum; use `analysis::find_peak` for the true maximum.
 - Field normalisation of GRD files follows GRASP's 4π W convention (confirmed by the owner).

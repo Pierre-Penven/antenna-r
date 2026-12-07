@@ -53,6 +53,14 @@ impl Mount {
     }
 
     /// Axis angles that point the boresight at `target` (mount frame).
+    ///
+    /// ```
+    /// use antenna_r::{Direction, steer::Mount};
+    /// use std::f64::consts::FRAC_PI_2;
+    /// // 0.5 rad from the zenith towards +X (east in ENU).
+    /// let (az, el) = Mount::AzEl.axes_for(Direction::from_theta_phi(0.5, 0.0));
+    /// assert!((az - FRAC_PI_2).abs() < 1e-12 && (el - (FRAC_PI_2 - 0.5)).abs() < 1e-12);
+    /// ```
     #[must_use]
     pub fn axes_for(self, target: Direction) -> (f64, f64) {
         let b = target.vec3();
@@ -64,17 +72,23 @@ impl Mount {
     }
 }
 
-/// Allowed range of one axis (radians, inclusive).
+/// Allowed range of one axis (radians, inclusive). Always finite with
+/// `min ≤ max` (the fields are private so clamping can never panic).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AxisRange {
-    /// Lowest angle.
-    pub min_rad: f64,
-    /// Highest angle.
-    pub max_rad: f64,
+    min_rad: f64,
+    max_rad: f64,
 }
 
 impl AxisRange {
     /// Validated range.
+    ///
+    /// ```
+    /// use antenna_r::steer::AxisRange;
+    /// let elevation = AxisRange::new(0.1, 1.5).unwrap();
+    /// assert_eq!((elevation.min_rad(), elevation.max_rad()), (0.1, 1.5));
+    /// assert!(AxisRange::new(1.5, 0.1).is_err());
+    /// ```
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`] for non-finite or reversed limits.
@@ -85,6 +99,18 @@ impl AxisRange {
             return Err(invalid("max_rad", format!("{max_rad} < min_rad {min_rad}")));
         }
         Ok(Self { min_rad, max_rad })
+    }
+
+    /// Lowest angle (radians).
+    #[must_use]
+    pub fn min_rad(&self) -> f64 {
+        self.min_rad
+    }
+
+    /// Highest angle (radians).
+    #[must_use]
+    pub fn max_rad(&self) -> f64 {
+        self.max_rad
     }
 
     fn contains(&self, a: f64) -> bool {
@@ -145,6 +171,10 @@ impl ScanLoss {
     }
 }
 
+/// Largest scan angle with a scan loss: just below 90°, where
+/// `10 n log10(cos θs)` becomes infinite.
+const MAX_ELECTRONIC_SCAN_RAD: f64 = FRAC_PI_2 - 1e-9;
+
 /// Precomputed scan-plane compression for beam broadening.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Broadening {
@@ -154,6 +184,18 @@ struct Broadening {
 }
 
 /// A pattern carried by a mount.
+///
+/// ```
+/// use antenna_r::{Direction, GainPattern};
+/// use antenna_r::parabolic::GaussianBeam;
+/// use antenna_r::steer::{Mount, Steered};
+/// let mut dish = Steered::new(GaussianBeam::new(40.0, 1f64.to_radians()).unwrap(), Mount::AzEl);
+/// // Azimuth 90° (east), elevation 30° in an ENU mount frame.
+/// dish.set_axes(90f64.to_radians(), 30f64.to_radians()).unwrap();
+/// let east_30 = Direction::from_theta_phi(60f64.to_radians(), 0.0);
+/// assert!(dish.boresight().angle_to(east_30) < 1e-12);
+/// assert!((dish.gain_dbi(east_30) - 40.0).abs() < 1e-9);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct Steered<P> {
     pattern: P,
@@ -211,7 +253,7 @@ impl<P: GainPattern> Steered<P> {
     #[must_use]
     pub fn with_scan_loss(mut self, scan_loss: ScanLoss) -> Self {
         self.scan_loss = Some(scan_loss);
-        self.limits.max_scan_rad = self.limits.max_scan_rad.min(FRAC_PI_2 - 1e-9);
+        self.limits.max_scan_rad = self.limits.max_scan_rad.min(MAX_ELECTRONIC_SCAN_RAD);
         self.update();
         self
     }
@@ -256,8 +298,13 @@ impl<P: GainPattern> Steered<P> {
     }
 
     /// Points as close to `target` as the limits allow: the scan angle is
-    /// pulled back to the cone, then each axis is clamped to its range.
+    /// pulled back to the cone, then each axis is clamped to its range. A
+    /// non-finite target (see [`Direction::is_nan`]) leaves the pointing
+    /// unchanged.
     pub fn point_at_clamped(&mut self, target: Direction) {
+        if target.is_nan() {
+            return;
+        }
         let max = self.limits.max_scan_rad;
         let target = if target.theta_rad() > max {
             Direction::from_theta_phi(max, target.phi_rad())
@@ -364,6 +411,12 @@ impl<P: GainPattern> GainPattern for Steered<P> {
 /// Gain lost by mispointing a pattern by `error_rad` in the plane `phi_rad`:
 /// boresight gain minus the gain at `(θ = error, φ)`, in dB (≥ 0 for a beam
 /// peaked on boresight).
+///
+/// ```
+/// use antenna_r::{parabolic::GaussianBeam, steer::pointing_loss_db};
+/// let beam = GaussianBeam::new(30.0, 0.05).unwrap();
+/// assert!((pointing_loss_db(&beam, 0.025, 0.0) - 3.0).abs() < 1e-9); // half the beamwidth
+/// ```
 #[must_use]
 pub fn pointing_loss_db<P: GainPattern + ?Sized>(pattern: &P, error_rad: f64, phi_rad: f64) -> f64 {
     pattern.gain_dbi(Direction::BORESIGHT) - pattern.gain_dbi(Direction::from_theta_phi(error_rad, phi_rad))
@@ -447,7 +500,10 @@ mod tests {
         s.set_roll(FRAC_PI_2).unwrap();
         // Major axis now along mount +Y.
         assert_close(s.gain_dbi(Direction::from_theta_phi(0.1, FRAC_PI_2)), 27.0, 1e-9);
-        assert!(s.set_roll(f64::NAN).is_err());
+        assert!(matches!(
+            s.set_roll(f64::NAN),
+            Err(AntennaError::InvalidParameter { name: "roll_rad", .. })
+        ));
     }
 
     #[test]
@@ -458,8 +514,20 @@ mod tests {
         assert_same(s.boresight(), Direction::from_theta_phi(0.025, 0.0));
         s.set_pointing_error(0.0, 0.025).unwrap();
         assert_same(s.boresight(), Direction::from_theta_phi(0.025, FRAC_PI_2));
-        assert!(s.set_pointing_error(f64::NAN, 0.0).is_err());
-        assert!(s.set_pointing_error(0.0, f64::INFINITY).is_err());
+        assert!(matches!(
+            s.set_pointing_error(f64::NAN, 0.0),
+            Err(AntennaError::InvalidParameter {
+                name: "error_x_rad",
+                ..
+            })
+        ));
+        assert!(matches!(
+            s.set_pointing_error(0.0, f64::INFINITY),
+            Err(AntennaError::InvalidParameter {
+                name: "error_y_rad",
+                ..
+            })
+        ));
         assert_close(pointing_loss_db(&beam(), 0.025, 0.0), 3.0, 1e-9);
     }
 
@@ -477,8 +545,14 @@ mod tests {
         assert!(matches!(s.point_at(west), Err(AntennaError::OutOfRange(_))));
         s.point_at_clamped(low);
         assert_close(s.axes().1, 0.1, 1e-15);
-        assert!(s.set_axes(f64::NAN, 0.5).is_err());
-        assert!(s.set_axes(0.5, f64::NAN).is_err());
+        assert!(matches!(
+            s.set_axes(f64::NAN, 0.5),
+            Err(AntennaError::InvalidParameter { name: "a1", .. })
+        ));
+        assert!(matches!(
+            s.set_axes(0.5, f64::NAN),
+            Err(AntennaError::InvalidParameter { name: "a2", .. })
+        ));
         s.set_axes(0.5, 0.5).unwrap();
         assert_eq!(s.axes(), (0.5, 0.5));
     }
@@ -501,14 +575,43 @@ mod tests {
             max_scan_rad: 4.0,
             ..SteeringLimits::default()
         };
-        assert!(Steered::new(beam(), Mount::Free).with_limits(bad).is_err());
+        assert!(matches!(
+            Steered::new(beam(), Mount::Free).with_limits(bad),
+            Err(AntennaError::InvalidParameter {
+                name: "max_scan_rad",
+                ..
+            })
+        ));
     }
 
     #[test]
     fn axis_range_validation() {
-        assert!(AxisRange::new(1.0, 0.0).is_err());
-        assert!(AxisRange::new(f64::NAN, 0.0).is_err());
-        assert!(AxisRange::new(0.0, f64::INFINITY).is_err());
+        assert!(matches!(
+            AxisRange::new(1.0, 0.0),
+            Err(AntennaError::InvalidParameter { name: "max_rad", .. })
+        ));
+        assert!(matches!(
+            AxisRange::new(f64::NAN, 0.0),
+            Err(AntennaError::InvalidParameter { name: "min_rad", .. })
+        ));
+        assert!(matches!(
+            AxisRange::new(0.0, f64::INFINITY),
+            Err(AntennaError::InvalidParameter { name: "max_rad", .. })
+        ));
+        let r = AxisRange::new(-0.5, 0.5).unwrap();
+        assert_eq!((r.min_rad(), r.max_rad()), (-0.5, 0.5));
+        assert_eq!(r.clamp(2.0), 0.5);
+    }
+
+    #[test]
+    fn clamped_pointing_ignores_a_nan_target() {
+        let mut s = Steered::new(beam(), Mount::AzEl);
+        let target = Direction::from_theta_phi(0.4, 1.0);
+        s.point_at_clamped(target);
+        let axes = s.axes();
+        s.point_at_clamped(Direction::from_theta_phi(f64::NAN, 0.0));
+        assert_eq!(s.axes(), axes);
+        assert_close(s.gain_dbi(target), 30.0, 1e-9);
     }
 
     #[test]
@@ -540,8 +643,17 @@ mod tests {
         let loss = ScanLoss::new(1.5, false).unwrap();
         assert_close(loss.gain_change_db(60f64.to_radians()), 15.0 * 0.5f64.log10(), 1e-12);
         let mut s = Steered::new(beam(), Mount::Free).with_scan_loss(loss);
-        assert!(s.point_at(Direction::from_theta_phi(FRAC_PI_2, 0.0)).is_err());
-        assert!(ScanLoss::new(-1.0, true).is_err());
-        assert!(ScanLoss::new(f64::NAN, true).is_err());
+        assert!(matches!(
+            s.point_at(Direction::from_theta_phi(FRAC_PI_2, 0.0)),
+            Err(AntennaError::OutOfRange(_))
+        ));
+        assert!(matches!(
+            ScanLoss::new(-1.0, true),
+            Err(AntennaError::InvalidParameter { name: "exponent", .. })
+        ));
+        assert!(matches!(
+            ScanLoss::new(f64::NAN, true),
+            Err(AntennaError::InvalidParameter { name: "exponent", .. })
+        ));
     }
 }

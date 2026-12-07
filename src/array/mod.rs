@@ -10,8 +10,11 @@
 //! normalisation by `Σ a_n²` gives the array gain relative to the power fed
 //! to the radiating elements and is exact for well-sampled lattices without
 //! mutual coupling (ADR 0004); failed elements radiate nothing and are left
-//! out of the sum. Use [`crate::analysis::directivity_dbi`] for an exact
-//! numerical directivity.
+//! out of the sum. For a numerical directivity, integrate the pattern with
+//! [`crate::analysis::mean_gain_db_piecewise`] and take the true peak from
+//! [`crate::analysis::find_peak`]: [`GainPattern::peak_gain_dbi`] of an
+//! array is an upper bound (all element contributions in phase, element
+//! peak), not the pattern maximum.
 //!
 //! Steering: [`SteeringMode::Phase`] sets `ψ_n = −k0 r_n · û0` at the
 //! design frequency, so the beam squints at other frequencies;
@@ -29,6 +32,7 @@ use std::sync::Arc;
 
 use geometry_r::math::Vec3;
 
+use crate::array::excitation::quantise_phase;
 use crate::direction::Direction;
 use crate::error::{AntennaError, Result, invalid, require_level_db, require_positive};
 use crate::math::{BRANCH_FREE_SIN_COS_LIMIT, Complex, branch_free_sin_cos};
@@ -399,14 +403,31 @@ impl<E: GainPattern> PhasedArray<E> {
         Ok(self)
     }
 
-    /// Steers the beam towards `target` (antenna frame).
+    /// Steers the beam towards `target` (antenna frame). With
+    /// [`SteeringMode::Phase`] the beam squints off the design frequency
+    /// (`sin θ = (f0/f) sin θ0`); with true time delay it does not.
+    ///
+    /// ```
+    /// use antenna_r::{Direction, GainPattern, Isotropic};
+    /// use antenna_r::array::{PhasedArray, SteeringMode, lattice::linear};
+    /// let f0 = 10e9;
+    /// let lambda = rf_r::fspl::wavelength_m(f0);
+    /// let mut a = PhasedArray::new(Isotropic::new(0.0).unwrap(), &linear(16, lambda / 2.0).unwrap(), f0).unwrap();
+    /// let target = Direction::from_theta_phi(30f64.to_radians(), 0.0);
+    /// a.steer(target, SteeringMode::Phase);
+    /// assert!((a.gain_dbi(target) - 10.0 * 16f64.log10()).abs() < 1e-9);
+    /// let squinted = Direction::from_theta_phi((0.5 / 1.1f64).asin(), 0.0);
+    /// assert!((a.gain_dbi_at(squinted, 1.1 * f0) - 10.0 * 16f64.log10()).abs() < 1e-9);
+    /// ```
     pub fn steer(&mut self, target: Direction, mode: SteeringMode) {
         self.steering = target;
         self.mode = mode;
         self.update_phases();
     }
 
-    /// Taper efficiency of the radiating elements.
+    /// Taper efficiency `(Σa)² / (N Σa²)` of the radiated amplitudes over
+    /// all `N` elements: failed elements count as zero amplitude, so
+    /// failures lower it.
     #[must_use]
     pub fn taper_efficiency(&self) -> f64 {
         taper::taper_efficiency(&self.amplitude)
@@ -452,10 +473,12 @@ impl<E: GainPattern> PhasedArray<E> {
         rf_r::db::to_db(self.array_factor(dir, freq_hz).norm_sqr() / self.power)
     }
 
-    /// Gain in dBi towards `dir` at `freq_hz`.
+    /// Gain in dBi towards `dir` at `freq_hz`; `NaN` for a non-finite
+    /// direction or a `NaN` frequency.
     #[must_use]
     pub fn gain_dbi_at(&self, dir: Direction, freq_hz: f64) -> f64 {
-        if dir.w().is_nan() {
+        // `max` below would turn a NaN gain into the floor.
+        if dir.is_nan() || freq_hz.is_nan() {
             return f64::NAN;
         }
         (self.element.gain_dbi(dir) + self.array_gain_db(dir, freq_hz)).max(self.floor_dbi)
@@ -492,7 +515,7 @@ impl<E: GainPattern> PhasedArray<E> {
             .map(|n| g.x[n].mul_add(u0, g.y[n].mul_add(v0, g.z[n] * w0)))
             .collect();
         let k0 = wavenumber(self.design_freq_hz);
-        let quantum = self.phase_bits.map(|b| TAU / f64::from(1u32 << b));
+        let bits = self.phase_bits;
         self.phase = self
             .projection
             .iter()
@@ -505,7 +528,7 @@ impl<E: GainPattern> PhasedArray<E> {
                     SteeringMode::Phase => -k0 * p + x,
                     SteeringMode::TrueTimeDelay => *x,
                 };
-                quantum.map_or(ideal, |q| (ideal / q).round() * q) + e
+                quantise_phase(ideal, bits) + e
             })
             .collect();
     }
@@ -517,8 +540,10 @@ impl<E: GainPattern> GainPattern for PhasedArray<E> {
         self.gain_dbi_at(dir, self.design_freq_hz)
     }
 
-    /// Upper bound of the gain: element peak + `10 log10((Σ a)² / Σ a²)`
-    /// (all element contributions in phase).
+    /// Upper bound of the gain, not the exact maximum: element peak +
+    /// `10 log10((Σ a)² / Σ a²)` (all element contributions in phase, at the
+    /// element's peak direction). A steered beam or a directive element
+    /// peaks lower; use [`crate::analysis::find_peak`] for the true maximum.
     fn peak_gain_dbi(&self) -> f64 {
         let sum: f64 = self.amplitude.iter().sum();
         self.element.peak_gain_dbi() + rf_r::db::to_db(sum * sum / self.power)
@@ -533,6 +558,19 @@ pub struct MultiBeamArray<E> {
 
 impl<E: GainPattern + Clone> MultiBeamArray<E> {
     /// One beam per steering of `base` (taper, failures and errors shared).
+    ///
+    /// ```
+    /// use antenna_r::{Direction, Isotropic};
+    /// use antenna_r::array::{MultiBeamArray, PhasedArray, SteeringMode, lattice::linear};
+    /// let lambda = rf_r::fspl::wavelength_m(10e9);
+    /// let base = PhasedArray::new(Isotropic::new(0.0).unwrap(), &linear(8, lambda / 2.0).unwrap(), 10e9).unwrap();
+    /// let left = Direction::from_theta_phi(0.3, std::f64::consts::PI);
+    /// let right = Direction::from_theta_phi(0.3, 0.0);
+    /// let beams = MultiBeamArray::new(&base, &[(left, SteeringMode::Phase), (right, SteeringMode::Phase)]).unwrap();
+    /// let mut g = [0.0; 2];
+    /// beams.gains_dbi(right, &mut g);
+    /// assert!((g[1] - 10.0 * 8f64.log10()).abs() < 1e-9 && g[0] < g[1]);
+    /// ```
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`] for an empty steering list.
@@ -706,8 +744,14 @@ mod tests {
         assert!(a.gain_dbi(target) < 10.0 * 8f64.log10());
         let b = a.clone().with_phase_bits(None).unwrap();
         assert_close(b.gain_dbi(target), 10.0 * 8f64.log10(), 1e-9);
-        assert!(ula(2).with_phase_bits(Some(0)).is_err());
-        assert!(ula(2).with_phase_bits(Some(17)).is_err());
+        assert!(matches!(
+            ula(2).with_phase_bits(Some(0)),
+            Err(AntennaError::InvalidParameter { name: "bits", .. })
+        ));
+        assert!(matches!(
+            ula(2).with_phase_bits(Some(17)),
+            Err(AntennaError::InvalidParameter { name: "bits", .. })
+        ));
     }
 
     #[test]
@@ -716,7 +760,13 @@ mod tests {
         // Two elements λ/2 apart: null at endfire (u = 1).
         assert_eq!(a.gain_dbi(Direction::from_theta_phi(PI / 2.0, 0.0)), -30.0);
         assert!(a.gain_dbi(Direction::from_theta_phi(f64::NAN, 0.0)).is_nan());
-        assert!(ula(2).with_floor_dbi(f64::NAN).is_err());
+        assert!(a.gain_dbi(Direction::from_theta_phi(0.0, f64::NAN)).is_nan());
+        // A NaN frequency propagates instead of returning the floor.
+        assert!(a.gain_dbi_at(Direction::BORESIGHT, f64::NAN).is_nan());
+        assert!(matches!(
+            ula(2).with_floor_dbi(f64::NAN),
+            Err(AntennaError::InvalidParameter { name: "floor_dbi", .. })
+        ));
     }
 
     #[test]
@@ -729,21 +779,48 @@ mod tests {
             PhasedArray::new(iso(), &[Vec3::new(f64::NAN, 0.0, 0.0)], F),
             Err(AntennaError::InvalidParameter { name: "positions", .. })
         ));
-        assert!(PhasedArray::new(iso(), &[Vec3::ZERO], 0.0).is_err());
+        assert!(matches!(
+            PhasedArray::new(iso(), &[Vec3::ZERO], 0.0),
+            Err(AntennaError::InvalidParameter {
+                name: "design_freq_hz",
+                ..
+            })
+        ));
         assert!(matches!(
             ula(2).with_amplitudes(&[1.0]),
             Err(AntennaError::InvalidParameter { name: "amplitudes", .. })
         ));
-        assert!(ula(2).with_amplitudes(&[1.0, -1.0]).is_err());
-        assert!(ula(2).with_amplitudes(&[0.0, 0.0]).is_err());
+        assert!(matches!(
+            ula(2).with_amplitudes(&[1.0, -1.0]),
+            Err(AntennaError::InvalidParameter { name: "amplitudes", .. })
+        ));
+        assert!(matches!(
+            ula(2).with_amplitudes(&[0.0, 0.0]),
+            Err(AntennaError::InvalidParameter { name: "amplitudes", .. })
+        ));
         assert!(matches!(
             ula(2).with_failed_elements(&[2]),
             Err(AntennaError::OutOfRange(_))
         ));
-        assert!(ula(2).with_failed_elements(&[0, 1]).is_err());
-        assert!(ula(2).with_errors(&[0.0], &[0.0, 0.0]).is_err());
-        assert!(ula(2).with_errors(&[0.0, 0.0], &[0.0]).is_err());
-        assert!(ula(2).with_errors(&[0.0, f64::NAN], &[0.0, 0.0]).is_err());
+        assert!(matches!(
+            ula(2).with_failed_elements(&[0, 1]),
+            Err(AntennaError::InvalidParameter { name: "amplitudes", .. })
+        ));
+        assert!(matches!(
+            ula(2).with_errors(&[0.0], &[0.0, 0.0]),
+            Err(AntennaError::InvalidParameter {
+                name: "amplitude_db",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ula(2).with_errors(&[0.0, 0.0], &[0.0]),
+            Err(AntennaError::InvalidParameter { name: "phase_rad", .. })
+        ));
+        assert!(matches!(
+            ula(2).with_errors(&[0.0, f64::NAN], &[0.0, 0.0]),
+            Err(AntennaError::InvalidParameter { name: "errors", .. })
+        ));
         assert_eq!(ula(2).design_freq_hz(), F);
     }
 
@@ -825,7 +902,10 @@ mod tests {
             mb.steer(5, d1, SteeringMode::Phase),
             Err(AntennaError::OutOfRange(_))
         ));
-        assert!(MultiBeamArray::new(&base, &[]).is_err());
+        assert!(matches!(
+            MultiBeamArray::new(&base, &[]),
+            Err(AntennaError::InvalidParameter { name: "steerings", .. })
+        ));
     }
 
     #[test]
@@ -871,9 +951,21 @@ mod tests {
     #[test]
     fn invalid_excitations_are_rejected() {
         let a = ula(2);
-        assert!(a.clone().with_excitation(&[1.0, 1.0], &[0.0]).is_err());
-        assert!(a.clone().with_excitation(&[1.0, 1.0], &[0.0, f64::NAN]).is_err());
-        assert!(a.clone().with_excitation(&[1.0], &[0.0, 0.0]).is_err());
-        assert!(a.with_excitation(&[0.0, 0.0], &[0.0, 0.0]).is_err());
+        assert!(matches!(
+            a.clone().with_excitation(&[1.0, 1.0], &[0.0]),
+            Err(AntennaError::InvalidParameter { name: "phases_rad", .. })
+        ));
+        assert!(matches!(
+            a.clone().with_excitation(&[1.0, 1.0], &[0.0, f64::NAN]),
+            Err(AntennaError::InvalidParameter { name: "phases_rad", .. })
+        ));
+        assert!(matches!(
+            a.clone().with_excitation(&[1.0], &[0.0, 0.0]),
+            Err(AntennaError::InvalidParameter { name: "amplitudes", .. })
+        ));
+        assert!(matches!(
+            a.with_excitation(&[0.0, 0.0], &[0.0, 0.0]),
+            Err(AntennaError::InvalidParameter { name: "amplitudes", .. })
+        ));
     }
 }

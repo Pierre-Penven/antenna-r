@@ -67,6 +67,12 @@ impl Direction {
 
     /// From direction cosines in the front hemisphere (`w = +√(1 − u² − v²)`).
     ///
+    /// ```
+    /// use antenna_r::Direction;
+    /// assert!((Direction::from_uv(0.6, 0.0).unwrap().w() - 0.8).abs() < 1e-15);
+    /// assert!(Direction::from_uv(0.8, 0.8).is_err()); // outside the unit circle
+    /// ```
+    ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
     /// when `u² + v² > 1` or a value is not finite.
@@ -83,6 +89,12 @@ impl Direction {
     }
 
     /// From X/Y tilts `atan2(u, w)` and `atan2(v, w)`, front hemisphere.
+    ///
+    /// ```
+    /// use antenna_r::Direction;
+    /// let s = Direction::from_tilts(0.2, -0.1).unwrap().to_scan_angles();
+    /// assert!((s.tilt_x_rad - 0.2).abs() < 1e-14 && (s.tilt_y_rad + 0.1).abs() < 1e-14);
+    /// ```
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
@@ -150,6 +162,21 @@ impl Direction {
     #[must_use]
     pub const fn w(self) -> f64 {
         self.v.z
+    }
+
+    /// Whether any component is `NaN`, i.e. the direction was built from
+    /// non-finite angles. Patterns return `NaN` for such directions.
+    ///
+    /// ```
+    /// use antenna_r::Direction;
+    /// assert!(!Direction::BORESIGHT.is_nan());
+    /// // θ = 0 with a NaN azimuth: w = 1 but u and v are NaN.
+    /// assert!(Direction::from_theta_phi(0.0, f64::NAN).is_nan());
+    /// ```
+    #[inline]
+    #[must_use]
+    pub fn is_nan(self) -> bool {
+        self.v.x.is_nan() || self.v.y.is_nan() || self.v.z.is_nan()
     }
 
     /// Off-boresight angle `θ` in `[0, π]`.
@@ -252,6 +279,10 @@ mod tests {
     #[test]
     fn non_finite_angles_propagate_nan() {
         assert!(Direction::from_theta_phi(f64::NAN, 0.0).theta_rad().is_nan());
+        assert!(Direction::from_theta_phi(f64::NAN, 0.0).is_nan());
+        assert!(Direction::from_theta_phi(0.0, f64::INFINITY).is_nan());
+        assert!(Direction::from_el_over_az(f64::NAN, 0.0).is_nan());
+        assert!(!Direction::from_theta_phi(3.0, 6.0).is_nan());
     }
 
     #[test]

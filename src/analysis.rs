@@ -13,6 +13,8 @@ use crate::pattern::GainPattern;
 const BRACKET_STEP_RAD: f64 = 1e-3;
 /// Bisection iterations: brackets of 1e-3 rad shrink below 1e-15 rad.
 const BISECTION_STEPS: usize = 40;
+/// Most grid points [`find_peak`] evaluates (a step of about 4.4e-4 rad).
+pub const MAX_PEAK_SEARCH_POINTS: usize = 100_000_000;
 
 /// Gain along the cut `φ = phi_rad` at each `θ` in `thetas_rad` (θ may be
 /// negative: `(−θ, φ)` is `(θ, φ + π)`).
@@ -143,7 +145,8 @@ pub fn refine_peak(pattern: &dyn GainPattern, start: Direction, step_rad: f64) -
 /// Highest gain over the sphere: the best point of a θ/φ grid of step
 /// `step_rad`, refined with [`refine_peak`]. The step must be finer than the
 /// narrowest lobe to be sure to find the global maximum. `None` for a
-/// non-positive or non-finite step.
+/// non-positive or non-finite step, or one so fine that the grid would
+/// exceed [`MAX_PEAK_SEARCH_POINTS`] points.
 ///
 /// ```
 /// use antenna_r::{Direction, analysis::find_peak, parabolic::GaussianBeam, steer::{Mount, Steered}};
@@ -157,8 +160,12 @@ pub fn find_peak(pattern: &dyn GainPattern, step_rad: f64) -> Option<(Direction,
     if !(step_rad.is_finite() && step_rad > 0.0) {
         return None;
     }
-    let n_theta = (PI / step_rad).ceil() as usize + 1;
-    let n_phi = (TAU / step_rad).ceil() as usize;
+    // Counted in floating point: a tiny step must not overflow the counts.
+    let (n_theta, n_phi) = ((PI / step_rad).ceil() + 1.0, (TAU / step_rad).ceil());
+    if n_theta * n_phi > MAX_PEAK_SEARCH_POINTS as f64 {
+        return None;
+    }
+    let (n_theta, n_phi) = (n_theta as usize, n_phi as usize);
     let mut best = (Direction::BORESIGHT, pattern.gain_dbi(Direction::BORESIGHT));
     for i in 0..n_theta {
         let theta = (i as f64 * step_rad).min(PI);
@@ -278,8 +285,11 @@ pub fn mean_gain_db(pattern: &dyn GainPattern, n_theta: usize, n_phi: usize) -> 
     mean_gain_db_piecewise(pattern, &[0.0, PI], n_theta, n_phi)
 }
 
-/// Directivity (dBi) implied by a pattern: peak gain minus the mean gain,
-/// with the same integration parameters as [`mean_gain_db_piecewise`].
+/// Directivity (dBi) implied by a pattern: [`GainPattern::peak_gain_dbi`]
+/// minus the mean gain, with the same integration parameters as
+/// [`mean_gain_db_piecewise`]. When `peak_gain_dbi` is only an upper bound
+/// (phased arrays), subtract the mean gain from the [`find_peak`] value
+/// instead.
 ///
 /// # Panics
 /// Same as [`mean_gain_db_piecewise`].
@@ -326,6 +336,14 @@ mod tests {
         // A back-hemisphere peak is found too.
         let q = CosineQ::new(1.0).unwrap();
         assert!(find_peak(&q, 0.3).unwrap().0.theta_rad() < 1e-6);
+    }
+
+    #[test]
+    fn find_peak_returns_none_for_a_grid_beyond_the_point_limit() {
+        // 1e-300 used to overflow the count (panic in debug); 4e-4 rad
+        // needs 1.2e8 points.
+        assert!(find_peak(&Lobes, 1e-300).is_none());
+        assert!(find_peak(&Lobes, 4e-4).is_none());
     }
 
     /// Peaks at θ = 0, null at θ = 0.5, side lobe at θ = 1.0.

@@ -87,7 +87,10 @@ impl ItuF699 {
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
     /// for a frequency outside 100 MHz–174.8 GHz, a non-positive `D/λ`,
-    /// `D/λ ≤ 0.63` below 1 GHz, or a peak gain not above `G1`.
+    /// `D/λ ≤ 0.63` below 1 GHz, a non-finite peak gain or one not above
+    /// `G1`, or a `D/λ`
+    /// so small that the first side lobe would end beyond the far angle
+    /// (`100 λ/D ≥ 48°`, i.e. `D/λ ≤ 2.08` from 1 to 70 GHz).
     pub fn new(d_over_lambda: f64, peak_gain_dbi: f64, freq_hz: f64) -> Result<Self> {
         let f = require_frequency(freq_hz, F699_MIN_HZ, F699_MAX_HZ, "F.699")?;
         let dl = require_d_over_lambda(d_over_lambda)?;
@@ -118,17 +121,18 @@ impl ItuF699 {
                 (false, true) => (100.0 / dl, 52.0 - ten_log_dl, near_end, -ten_log_dl),
             }
         };
+        let envelope = StepEnvelope {
+            peak_gain_dbi: gmax,
+            d_over_lambda: dl,
+            phi_m_deg: phi_m_deg(dl, gmax, g1),
+            g1_dbi: g1,
+            g1_end_deg,
+            near_const_db,
+            near_end_deg,
+            far_dbi,
+        };
         Ok(Self {
-            envelope: StepEnvelope {
-                peak_gain_dbi: gmax,
-                d_over_lambda: dl,
-                phi_m_deg: phi_m_deg(dl, gmax, g1),
-                g1_dbi: g1,
-                g1_end_deg,
-                near_const_db,
-                near_end_deg,
-                far_dbi,
-            },
+            envelope: envelope.checked()?,
         })
     }
 
@@ -237,8 +241,9 @@ impl ItuF1245 {
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-    /// for a frequency outside 1–86 GHz, a non-positive `D/λ` or a peak gain
-    /// not above `G1`.
+    /// for a frequency outside 1–86 GHz, a non-positive `D/λ`, a non-finite
+    /// peak gain or one not above `G1`, or (average model) a main lobe so
+    /// wide that the `G1` segment would end beyond the far angle.
     pub fn new(d_over_lambda: f64, peak_gain_dbi: f64, freq_hz: f64, model: F1245Model) -> Result<Self> {
         let f = require_frequency(freq_hz, F1245_MIN_HZ, F1245_MAX_HZ, "F.1245")?;
         let dl = require_d_over_lambda(d_over_lambda)?;
@@ -273,17 +278,22 @@ impl ItuF1245 {
                 39.8 * dl.powf(-0.8),
             ),
         };
+        let envelope = StepEnvelope {
+            peak_gain_dbi: gmax,
+            d_over_lambda: dl,
+            phi_m_deg: phi_m,
+            g1_dbi: g1,
+            g1_end_deg,
+            near_const_db,
+            near_end_deg,
+            far_dbi,
+        };
         Ok(Self {
             model,
-            envelope: StepEnvelope {
-                peak_gain_dbi: gmax,
-                d_over_lambda: dl,
-                phi_m_deg: phi_m,
-                g1_dbi: g1,
-                g1_end_deg,
-                near_const_db,
-                near_end_deg,
-                far_dbi,
+            // The generalised model has no G1 plateau (`g1_end_deg` unused).
+            envelope: match model {
+                F1245Model::Average => envelope.checked()?,
+                F1245Model::Generalized => envelope,
             },
             phi_r_deg,
         })
@@ -533,5 +543,40 @@ mod tests {
         assert!(ItuF1245::new(100.0, f64::NAN, 10e9, F1245Model::Average).is_err());
         assert!(ItuF1245::from_d_over_lambda(0.0, 10e9, F1245Model::Average).is_err());
         assert!(ItuF1245::from_peak_gain_dbi(f64::NAN, 10e9, F1245Model::Average).is_err());
+    }
+    #[test]
+    fn f699_rejects_a_first_side_lobe_beyond_the_far_angle() {
+        // 1–70 GHz, D/λ ≤ 100: G1 runs to 100 λ/D, which must stay below 48°.
+        assert!(matches!(
+            ItuF699::from_d_over_lambda(2.0, 8e9),
+            Err(AntennaError::InvalidParameter {
+                name: "d_over_lambda",
+                ..
+            })
+        ));
+        assert!(ItuF699::from_d_over_lambda(2.1, 8e9).is_ok());
+        // From 70 GHz the far angle is 120°: D/λ = 2 is fine, 0.8 is not.
+        assert!(ItuF699::from_d_over_lambda(2.0, 75e9).is_ok());
+        assert!(matches!(
+            ItuF699::from_d_over_lambda(0.8, 75e9),
+            Err(AntennaError::InvalidParameter {
+                name: "d_over_lambda",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn f1245_average_rejects_a_main_lobe_past_the_far_angle() {
+        // D/λ = 2, Gmax = 60 dBi: φm = 10 √(60 − G1) ≈ 73° > 48°.
+        assert!(matches!(
+            ItuF1245::new(2.0, 60.0, 8e9, F1245Model::Average),
+            Err(AntennaError::InvalidParameter {
+                name: "d_over_lambda",
+                ..
+            })
+        ));
+        // The generalised model has no G1 plateau and accepts it.
+        assert!(ItuF1245::new(2.0, 60.0, 8e9, F1245Model::Generalized).is_ok());
     }
 }

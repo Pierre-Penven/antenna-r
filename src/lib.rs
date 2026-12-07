@@ -7,16 +7,23 @@
 //! | Module | Antennas |
 //! |---|---|
 //! | [`parabolic`] | uniform and tapered circular apertures, Gaussian beams |
-//! | [`parabolic::itu`] | ITU-R S.465-6, S.580-6, S.672-4 patterns |
+//! | [`parabolic::itu`] | ITU-R S.465, S.580, S.1428, F.699, F.1245, S.672, S.1528, BO.1213, BO.1295 and RR Appendix 30/30A patterns |
 //! | [`grd`] | gridded patterns: TICRA GRASP `.grd` files, CSV tables, 1-D cuts |
 //! | [`steer`] | any pattern on a mount (az/el, X/Y, free), limits, scan loss |
-//! | [`array`](mod@array) | phased arrays: lattices, tapers, steering, multi-beam |
+//! | [`array`](mod@array) | phased arrays: lattices, tapers, steering, multi-beam, synthesis, fast kernel |
 //! | [`frames`] | gain towards ECEF targets via `geometry_r` frames |
 //! | [`analysis`] | cuts, maps, beamwidths, side lobes, directivity integration |
 //!
 //! Conventions: antenna boresight `+Z`, `θ` off boresight, `φ` from `+X`
 //! towards `+Y`; SI units inside (m, Hz, rad), unit suffixes on every name;
 //! gains are absolute (dBi).
+//!
+//! Contract of every [`GainPattern`] (checked on all models by
+//! `tests/contract.rs`): constructors validate and return
+//! [`Result`]; evaluation never allocates, never panics and never returns
+//! `NaN` for a finite direction (back hemisphere included); a non-finite
+//! direction ([`Direction::is_nan`]) gives `NaN`; no direction exceeds
+//! [`GainPattern::peak_gain_dbi`].
 //!
 //! ```
 //! use antenna_r::prelude::*;

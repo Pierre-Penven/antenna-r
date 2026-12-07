@@ -131,7 +131,8 @@ impl ItuS672 {
     }
 
     /// Gain at off-axis angle `psi_deg` in a plane where the half
-    /// beamwidth is `psi_b_deg`.
+    /// beamwidth is `psi_b_deg`; `NaN` when `psi_b_deg` is not positive or
+    /// an angle is `NaN`.
     #[must_use]
     pub fn gain_at_deg(&self, psi_deg: f64, psi_b_deg: f64) -> f64 {
         self.envelope.gain_at_deg(psi_deg, psi_b_deg)
@@ -265,7 +266,8 @@ impl ItuS1528 {
     }
 
     /// Gain at off-axis angle `psi_deg` in a plane where the half
-    /// beamwidth is `psi_b_deg`.
+    /// beamwidth is `psi_b_deg`; `NaN` when `psi_b_deg` is not positive or
+    /// an angle is `NaN`.
     #[must_use]
     pub fn gain_at_deg(&self, psi_deg: f64, psi_b_deg: f64) -> f64 {
         self.envelope.gain_at_deg(psi_deg, psi_b_deg)
@@ -397,9 +399,13 @@ impl ItuS1528Ngso {
     }
 
     /// Gain at off-axis angle `psi_deg` in a plane where the half
-    /// beamwidth is `psi_b_deg`.
+    /// beamwidth is `psi_b_deg`; `NaN` when `psi_b_deg` is not positive or
+    /// an angle is `NaN`.
     #[must_use]
     pub fn gain_at_deg(&self, psi_deg: f64, psi_b_deg: f64) -> f64 {
+        if psi_deg.is_nan() || psi_b_deg.is_nan() || psi_b_deg <= 0.0 {
+            return f64::NAN;
+        }
         let y = psi_b_deg * self.y_over_psi_b;
         let gm_ls = self.peak_gain_dbi + self.cross_point_db;
         if psi_deg < y {
@@ -407,8 +413,6 @@ impl ItuS1528Ngso {
             self.peak_gain_dbi - 3.0 * r * r
         } else if psi_deg < y * 10f64.powf(0.04 * (gm_ls - self.far_dbi)) {
             gm_ls - 25.0 * (psi_deg / y).log10()
-        } else if psi_deg.is_nan() {
-            f64::NAN
         } else {
             self.far_dbi
         }
@@ -502,8 +506,9 @@ impl ItuS1528Taylor {
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-    /// for a non-finite gain, a non-positive `SLR`, sizes or frequency, or
-    /// `lobes` outside `1..=S1528_TAYLOR_MAX_LOBES`.
+    /// for a non-finite gain, a non-positive `SLR` or one so large that `A`
+    /// overflows (above about 6000 dB), non-positive sizes or frequency, or
+    /// `lobes` outside `1..=`[`S1528_TAYLOR_MAX_LOBES`](super::S1528_TAYLOR_MAX_LOBES).
     pub fn new(peak_gain_dbi: f64, slr_db: f64, lobes: u32, lr_m: f64, lt_m: f64, freq_hz: f64) -> Result<Self> {
         let gmax = require_finite("peak_gain_dbi", peak_gain_dbi)?;
         let slr = require_positive("slr_db", slr_db)?;
@@ -517,6 +522,12 @@ impl ItuS1528Taylor {
         let lt = require_positive("lt_m", lt_m)?;
         let lambda = rf_r::fspl::wavelength_m(require_positive("freq_hz", freq_hz)?);
         let a = rf_r::db::amplitude_from_db(slr).acosh() / PI;
+        if !a.is_finite() {
+            return Err(invalid(
+                "slr_db",
+                format!("too large: the Taylor parameter A = acosh(10^(SLR/20))/π overflows at {slr} dB"),
+            ));
+        }
         let a2 = a * a;
         let half = |i: u32| f64::from(i) - 0.5;
         let sigma = bessel_j1_zero(lobes) / PI / half(lobes).mul_add(half(lobes), a2).sqrt();
@@ -594,11 +605,10 @@ impl ItuS1528Taylor {
 impl GainPattern for ItuS1528Taylor {
     #[inline]
     fn gain_dbi(&self, dir: Direction) -> f64 {
-        let w = dir.w();
-        if w.is_nan() {
+        if dir.is_nan() {
             return f64::NAN;
         }
-        if w < 0.0 {
+        if dir.w() < 0.0 {
             return self.floor_dbi;
         }
         let field = self.field(self.u_parameter(dir));
@@ -798,9 +808,51 @@ mod tests {
                 ..
             })
         ));
-        assert!(ItuS1528Ngso::circular(f64::NAN, deg, S1528Orbit::Meo, 0.0).is_err());
-        assert!(ItuS1528Ngso::circular(35.0, 0.0, S1528Orbit::Meo, 0.0).is_err());
-        assert!(ItuS1528Ngso::circular(35.0, deg, S1528Orbit::Leo, f64::NAN).is_err());
+        assert!(matches!(
+            ItuS1528Ngso::circular(f64::NAN, deg, S1528Orbit::Meo, 0.0),
+            Err(AntennaError::InvalidParameter {
+                name: "peak_gain_dbi",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ItuS1528Ngso::circular(35.0, 0.0, S1528Orbit::Meo, 0.0),
+            Err(AntennaError::InvalidParameter {
+                name: "half_major_rad",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ItuS1528Ngso::circular(35.0, deg, S1528Orbit::Leo, f64::NAN),
+            Err(AntennaError::InvalidParameter {
+                name: "far_level_dbi",
+                ..
+            })
+        ));
+        assert!(p.gain_at_deg(1.0, 0.0).is_nan());
+        assert!(p.gain_at_deg(f64::NAN, 1.0).is_nan());
+        assert!(p.gain_dbi(Direction::from_theta_phi(f64::NAN, 0.0)).is_nan());
+    }
+
+    #[test]
+    fn plane_dependent_patterns_propagate_nan_directions() {
+        let nan = Direction::from_theta_phi(f64::NAN, 0.0);
+        let s672 = ItuS672::circular(40.0, 0.02, S672SideLobe::Minus20).unwrap();
+        let s1528 = ItuS1528::circular(40.0, 0.02, S1528SideLobe::Minus20).unwrap();
+        assert!(s672.gain_dbi(nan).is_nan());
+        assert!(s1528.gain_dbi(nan).is_nan());
+        assert!(s672.gain_at_deg(1.0, 0.0).is_nan());
+        assert!(s1528.gain_at_deg(1.0, -1.0).is_nan());
+    }
+
+    #[test]
+    fn wide_beams_use_the_back_lobe_beyond_90_degrees() {
+        // ψb = 20°: b ψb = 126° would otherwise run segment (2b) into the back hemisphere.
+        let p = ItuS1528::circular(30.0, 20f64.to_radians(), S1528SideLobe::Minus15).unwrap();
+        let lb = (15.0 - 15.0 + 0.25 * 30.0_f64).max(0.0);
+        assert_eq!(at_deg(&p, 120.0), lb);
+        let p = ItuS672::circular(50.0, 2f64.to_radians(), S672SideLobe::Minus20).unwrap();
+        assert_eq!(at_deg(&p, 120.0), (15.0 - 20.0 + 0.25 * 50.0_f64).max(0.0));
     }
 
     #[test]
@@ -888,6 +940,7 @@ mod tests {
         for (args, name) in [
             ((f64::NAN, 20.0, 4, 1.0, 1.0, 12e9), "peak_gain_dbi"),
             ((40.0, 0.0, 4, 1.0, 1.0, 12e9), "slr_db"),
+            ((40.0, 7000.0, 4, 1.0, 1.0, 12e9), "slr_db"),
             ((40.0, 20.0, 0, 1.0, 1.0, 12e9), "lobes"),
             ((40.0, 20.0, 65, 1.0, 1.0, 12e9), "lobes"),
             ((40.0, 20.0, 4, 0.0, 1.0, 12e9), "lr_m"),

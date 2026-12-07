@@ -3,7 +3,8 @@
 //! off-axis e.i.r.p.).
 
 use super::{
-    PolarComponent, dish_d_over_lambda, main_lobe_parabola_dbi, off_axis_deg, phi_m_deg, require_d_over_lambda,
+    MAIN_LOBE_COEFF, PolarComponent, dish_d_over_lambda, main_lobe_parabola_dbi, off_axis_deg, phi_m_deg,
+    require_d_over_lambda, require_main_lobe_above,
 };
 use crate::direction::Direction;
 use crate::error::{Result, invalid, require_finite};
@@ -70,7 +71,10 @@ impl ItuBo1213 {
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-    /// for `D/λ < 11` (or non-finite) or an efficiency outside `(0, 1]`.
+    /// for `D/λ < 11` (or non-finite), an efficiency outside `(0, 1]`, or a
+    /// combination for which the recommendation's construction breaks down:
+    /// `Gmax ≤ G1` (no main lobe) or `C ≥ 0` (the text requires a negative
+    /// `C`; both happen for very large `D/λ` or very low efficiencies).
     pub fn new(d_over_lambda: f64, efficiency: f64, component: PolarComponent) -> Result<Self> {
         let dl = require_d_over_lambda(d_over_lambda)?;
         if !(dl >= BO1213_MIN_D_OVER_LAMBDA && dl.is_finite()) {
@@ -83,8 +87,16 @@ impl ItuBo1213 {
         let gmax = rf_r::db::to_db(eta * (std::f64::consts::PI * dl).powi(2));
         let phi_r_deg = 95.0 / dl;
         let g1_dbi = 29.0 - 25.0 * phi_r_deg.log10();
-        let phi_0_deg = 2.0 / dl * (3.0f64 / 0.0025).sqrt();
+        require_main_lobe_above(gmax, g1_dbi)?;
+        let phi_0_deg = 2.0 / dl * (3.0 / MAIN_LOBE_COEFF).sqrt();
         let phi_1_deg = phi_0_deg / 2.0 * 10.1875f64.sqrt();
+        let c_db = 21.0 - 25.0 * phi_1_deg.log10() - (gmax - 17.0);
+        if c_db >= 0.0 {
+            return Err(invalid(
+                "efficiency",
+                format!("gives C = {c_db} dB; the cross-polar pattern needs C < 0"),
+            ));
+        }
         Ok(Self {
             peak_gain_dbi: gmax,
             d_over_lambda: dl,
@@ -94,7 +106,7 @@ impl ItuBo1213 {
             phi_r_deg,
             phi_0_deg,
             phi_1_deg,
-            c_db: 21.0 - 25.0 * phi_1_deg.log10() - (gmax - 17.0),
+            c_db,
         })
     }
 
@@ -179,11 +191,12 @@ impl GainPattern for ItuBo1213 {
         self.gain_at_deg(off_axis_deg(dir))
     }
     /// Maximum of the selected component: `Gmax` (co-polar) or
-    /// `Gmax − 17` (cross-polar).
+    /// `max(Gmax − 17, 0)` dBi (cross-polar: the plateau, or the 0 dBi back
+    /// level for a low-gain antenna).
     fn peak_gain_dbi(&self) -> f64 {
         match self.component {
             PolarComponent::CoPolar => self.peak_gain_dbi,
-            PolarComponent::CrossPolar => self.peak_gain_dbi - 17.0,
+            PolarComponent::CrossPolar => (self.peak_gain_dbi - 17.0).max(back_levels_dbi(BO1213_BACK_DEG)),
         }
     }
 }
@@ -405,5 +418,38 @@ mod tests {
         assert_eq!(p.peak_gain_dbi(), 22.0);
         assert!(p.gain_at_deg(f64::NAN).is_nan());
         assert!(ItuBo1295::new(f64::NAN, PolarComponent::CoPolar).is_err());
+    }
+    #[test]
+    fn bo1213_rejects_a_missing_main_lobe() {
+        // D/λ = 2·10⁴, η = 0.1: Gmax = 86.0 dBi but G1 = 29 − 25 log(95/D/λ) = 87.1 dBi.
+        assert!(matches!(
+            ItuBo1213::new(2e4, 0.1, PolarComponent::CoPolar),
+            Err(AntennaError::InvalidParameter {
+                name: "peak_gain_dbi",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn bo1213_rejects_a_non_negative_c() {
+        // η = 0.012 at D/λ = 11: Gmax = 11.6 dBi is above G1 = 5.6 dBi, but C = +1.4 dB.
+        assert!(matches!(
+            ItuBo1213::new(11.0, 0.012, PolarComponent::CrossPolar),
+            Err(AntennaError::InvalidParameter { name: "efficiency", .. })
+        ));
+    }
+
+    #[test]
+    fn bo1213_cross_polar_peak_is_the_true_maximum() {
+        // A low-gain antenna whose cross-polar plateau is below the 0 dBi back level.
+        // η = 0.03: Gmax = 15.5 dBi, plateau Gmax − 17 = −1.5 dBi, C = −2.6 dB.
+        let p = ItuBo1213::new(11.0, 0.03, PolarComponent::CrossPolar).unwrap();
+        assert!(p.cross_polar_c_db() < 0.0);
+        assert_close(p.peak_gain_dbi(), 0.0, 1e-12);
+        let max = (0..=1800)
+            .map(|i| p.gain_at_deg(f64::from(i) * 0.1))
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert_close(max, p.peak_gain_dbi(), 1e-12);
     }
 }

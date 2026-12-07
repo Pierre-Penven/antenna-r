@@ -25,7 +25,11 @@ pub trait GainPattern: Send + Sync {
     /// Absolute gain in dBi towards `dir` (antenna frame).
     fn gain_dbi(&self, dir: Direction) -> f64;
 
-    /// Maximum gain of the pattern in dBi.
+    /// Maximum gain of the pattern in dBi. No direction exceeds it. Models
+    /// whose maximum has no closed form return a documented upper bound
+    /// instead ([`PhasedArray`](crate::array::PhasedArray)); use
+    /// [`analysis::find_peak`](crate::analysis::find_peak) for the true
+    /// maximum of any pattern.
     fn peak_gain_dbi(&self) -> f64;
 
     /// Gain for many directions into a caller buffer.
@@ -101,8 +105,7 @@ impl Isotropic {
 impl GainPattern for Isotropic {
     #[inline]
     fn gain_dbi(&self, dir: Direction) -> f64 {
-        // Keeps the NaN contract for non-finite directions.
-        self.gain_dbi + 0.0 * dir.w()
+        if dir.is_nan() { f64::NAN } else { self.gain_dbi }
     }
     fn peak_gain_dbi(&self) -> f64 {
         self.gain_dbi
@@ -169,14 +172,13 @@ impl CosineQ {
 impl GainPattern for CosineQ {
     #[inline]
     fn gain_dbi(&self, dir: Direction) -> f64 {
-        let w = dir.w();
-        if w.is_nan() {
+        if dir.is_nan() {
             return f64::NAN;
         }
+        let w = dir.w();
         if w <= 0.0 {
             return self.floor_dbi;
         }
-        // 10 q log10(w), written with ln for speed.
         let g = self.peak_gain_dbi + self.q * rf_r::db::to_db(w);
         g.max(self.floor_dbi)
     }

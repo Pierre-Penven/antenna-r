@@ -36,7 +36,9 @@ pub use bss::{BO1295_PEAK_GAIN_DBI, ItuBo1213, ItuBo1295};
 pub use earth::{ItuS465, ItuS580, ItuS1428, S465Variant};
 pub use fixed::{F1245Model, ItuF699, ItuF1245};
 pub use rr_ap30::{Ap30EarthKind, Ap30EarthReceive, Ap30Satellite, Ap30SatelliteKind, Ap30aEarthTransmit, Ap30aPlan};
-pub use satellite::{ItuS672, ItuS1528, ItuS1528Ngso, ItuS1528Taylor, S672SideLobe, S1528Orbit, S1528SideLobe};
+pub use satellite::{
+    ItuS672, ItuS1528, ItuS1528Ngso, ItuS1528Taylor, S672SideLobe, S1528_TAYLOR_MAX_LOBES, S1528Orbit, S1528SideLobe,
+};
 
 /// Polarisation component of a pattern that the recommendation defines for
 /// both the co-polar and the cross-polar response.
@@ -88,7 +90,9 @@ fn require_main_lobe_above(peak_gain_dbi: f64, g1_dbi: f64) -> Result<()> {
 /// Main lobe used below `φmin`, where S.465 and S.580 define no gain: the
 /// RR Appendix 7 parabola `Gmax − 2.5·10⁻³ (D/λ · φ)²`, not lower than the
 /// envelope value at `φmin` and never above `Gmax`. This is a crate choice
-/// that keeps the pattern continuous at `φmin`.
+/// that keeps the pattern continuous at `φmin`; [`MainLobe::new`] rejects
+/// the parameters for which it cannot (`Gmax` below the envelope at `φmin`,
+/// or `φmin` inside the far region).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct MainLobe {
     peak_gain_dbi: f64,
@@ -98,6 +102,30 @@ struct MainLobe {
 }
 
 impl MainLobe {
+    /// Validated main lobe: `φmin` below the far angle (48°) and
+    /// `Gmax ≥ G(φmin)`, so the pattern is continuous at `φmin` and never
+    /// exceeds `Gmax`.
+    fn new(peak_gain_dbi: f64, d_over_lambda: f64, phi_min_deg: f64, gain_at_phi_min_dbi: f64) -> Result<Self> {
+        if phi_min_deg >= FAR_ANGLE_DEG {
+            return Err(invalid(
+                "d_over_lambda",
+                format!("too small: φmin = {phi_min_deg}° reaches the far region (≥ {FAR_ANGLE_DEG}°)"),
+            ));
+        }
+        if peak_gain_dbi < gain_at_phi_min_dbi {
+            return Err(invalid(
+                "peak_gain_dbi",
+                format!("must be at least the envelope gain at φmin ({gain_at_phi_min_dbi} dBi), got {peak_gain_dbi}"),
+            ));
+        }
+        Ok(Self {
+            peak_gain_dbi,
+            d_over_lambda,
+            phi_min_deg,
+            gain_at_phi_min_dbi,
+        })
+    }
+
     fn gain_dbi(&self, phi_deg: f64) -> f64 {
         main_lobe_parabola_dbi(self.peak_gain_dbi, self.d_over_lambda, phi_deg)
             .max(self.gain_at_phi_min_dbi)
@@ -126,6 +154,23 @@ struct StepEnvelope {
 }
 
 impl StepEnvelope {
+    /// Checks that the `G1` segment ends before the far level starts
+    /// (`g1_end < near_end`); for small `D/λ` it would otherwise run past the
+    /// far angle and skip the side-lobe segment.
+    fn checked(self) -> Result<Self> {
+        if self.g1_end_deg < self.near_end_deg {
+            Ok(self)
+        } else {
+            Err(invalid(
+                "d_over_lambda",
+                format!(
+                    "too small: the first side lobe ends at {}°, beyond the far angle {}°",
+                    self.g1_end_deg, self.near_end_deg
+                ),
+            ))
+        }
+    }
+
     fn gain_at_deg(&self, phi_deg: f64) -> f64 {
         if phi_deg < self.phi_m_deg {
             main_lobe_parabola_dbi(self.peak_gain_dbi, self.d_over_lambda, phi_deg)
@@ -228,6 +273,8 @@ impl BeamEllipse {
 const ENVELOPE_B: f64 = 6.32;
 /// Far side-lobe level `LF` of S.672-4 and S.1528-1 `recommends 1.2` (dBi).
 const ENVELOPE_LF_DBI: f64 = 0.0;
+/// Off-axis angle beyond which the back-lobe level `LB` applies (degrees).
+const BACK_LOBE_START_DEG: f64 = 90.0;
 
 /// Six-segment envelope shared by S.672-4 `recommends 1` and S.1528-1
 /// `recommends 1.2` (ψ in degrees):
@@ -242,6 +289,9 @@ const ENVELOPE_LF_DBI: f64 = 0.0;
 /// X = Gm + LN + 25 log(b ψb),  Y = b ψb 10^(0.04 (Gm + LN − LF))
 /// LB = max(15 + LN + 0.25 Gm + 5 log z, 0) dBi
 /// ```
+///
+/// The back-lobe level `LB` applies beyond 90° whatever the beamwidth: for
+/// wide beams (`b ψb > 90°` or `Y > 90°`) segments (2) and (3) stop at 90°.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct SideLobeEnvelope {
     peak_gain_dbi: f64,
@@ -279,7 +329,15 @@ impl SideLobeEnvelope {
         })
     }
 
+    /// Gain at `psi_deg` for the half beamwidth `psi_b_deg`; `NaN` when
+    /// `psi_b_deg` is not positive or an angle is `NaN`.
     fn gain_at_deg(&self, psi_deg: f64, psi_b_deg: f64) -> f64 {
+        if psi_deg.is_nan() || psi_b_deg.is_nan() || psi_b_deg <= 0.0 {
+            return f64::NAN;
+        }
+        if psi_deg > BACK_LOBE_START_DEG {
+            return self.back_lobe_dbi;
+        }
         let r = psi_deg / psi_b_deg;
         let gm_ln = self.peak_gain_dbi + self.level_db;
         let b_psi = ENVELOPE_B * psi_b_deg;
@@ -291,12 +349,8 @@ impl SideLobeEnvelope {
             gm_ln
         } else if psi_deg <= b_psi * 10f64.powf(0.04 * (gm_ln - ENVELOPE_LF_DBI)) {
             gm_ln + 25.0 * b_psi.log10() - 25.0 * psi_deg.log10()
-        } else if psi_deg <= 90.0 {
-            ENVELOPE_LF_DBI
-        } else if psi_deg.is_nan() {
-            f64::NAN
         } else {
-            self.back_lobe_dbi
+            ENVELOPE_LF_DBI
         }
     }
 
@@ -370,9 +424,104 @@ mod tests {
 
     #[test]
     fn dish_helpers_validate() {
-        assert!(dish_d_over_lambda(0.0, 1e9).is_err());
-        assert!(dish_d_over_lambda(1.0, -1.0).is_err());
-        assert!(dish_d_over_lambda_and_gain(1.0, 1e9, 1.5).is_err());
+        assert!(matches!(
+            dish_d_over_lambda(0.0, 1e9),
+            Err(AntennaError::InvalidParameter { name: "diameter_m", .. })
+        ));
+        assert!(matches!(
+            dish_d_over_lambda(1.0, -1.0),
+            Err(AntennaError::InvalidParameter { name: "freq_hz", .. })
+        ));
+        assert!(matches!(
+            dish_d_over_lambda_and_gain(1.0, 1e9, 1.5),
+            Err(AntennaError::InvalidParameter { name: "efficiency", .. })
+        ));
         assert_eq!(PolarComponent::default(), PolarComponent::CoPolar);
+    }
+
+    #[test]
+    fn main_lobe_rejects_a_peak_below_the_envelope_or_a_far_phi_min() {
+        let lobe = MainLobe::new(40.0, 100.0, 1.0, 32.0).unwrap();
+        assert_eq!(lobe.gain_dbi(0.0), 40.0);
+        assert_eq!(lobe.gain_dbi(0.99), 32.0_f64.max(40.0 - 2.5e-3 * 99.0 * 99.0));
+        // Gmax equal to the envelope at φmin is the flat limit: accepted.
+        assert!(MainLobe::new(32.0, 100.0, 1.0, 32.0).is_ok());
+        assert!(matches!(
+            MainLobe::new(31.9, 100.0, 1.0, 32.0),
+            Err(AntennaError::InvalidParameter {
+                name: "peak_gain_dbi",
+                ..
+            })
+        ));
+        assert!(matches!(
+            MainLobe::new(40.0, 2.0, 48.0, -10.0),
+            Err(AntennaError::InvalidParameter {
+                name: "d_over_lambda",
+                ..
+            })
+        ));
+    }
+
+    fn step_envelope(g1_end_deg: f64) -> StepEnvelope {
+        StepEnvelope {
+            peak_gain_dbi: 10.0,
+            d_over_lambda: 2.0,
+            phi_m_deg: 20.0,
+            g1_dbi: 5.0,
+            g1_end_deg,
+            near_const_db: 30.0,
+            near_end_deg: 48.0,
+            far_dbi: -5.0,
+        }
+    }
+
+    #[test]
+    fn step_envelope_needs_the_first_side_lobe_before_the_far_angle() {
+        assert!(step_envelope(47.9).checked().is_ok());
+        assert!(matches!(
+            step_envelope(48.0).checked(),
+            Err(AntennaError::InvalidParameter {
+                name: "d_over_lambda",
+                ..
+            })
+        ));
+    }
+
+    fn side_lobe_envelope(half_beamwidth_deg: f64) -> SideLobeEnvelope {
+        let hb = half_beamwidth_deg.to_radians();
+        let ellipse = BeamEllipse::new(("major", "minor"), hb, hb, 0.0, 90.0).unwrap();
+        SideLobeEnvelope::new(30.0, ellipse, -20.0, 2.0, |_| 2.58).unwrap()
+    }
+
+    #[test]
+    fn side_lobe_envelope_uses_the_back_lobe_beyond_90_degrees_even_for_wide_beams() {
+        // b ψb = 6.32 × 20° ≫ 90°: segment (2b) would run into the back hemisphere.
+        let wide = side_lobe_envelope(20.0);
+        let lb = (15.0 - 20.0 + 0.25 * 30.0_f64).max(0.0);
+        assert_eq!(wide.gain_at_deg(90.0, 20.0), 30.0 - 20.0);
+        assert_eq!(wide.gain_at_deg(90.1, 20.0), lb);
+        assert_eq!(wide.gain_at_deg(180.0, 20.0), lb);
+        // A narrow beam reaches LF before 90°, then LB.
+        let narrow = side_lobe_envelope(1.0);
+        assert_eq!(narrow.gain_at_deg(90.0, 1.0), ENVELOPE_LF_DBI);
+        assert_eq!(narrow.gain_at_deg(91.0, 1.0), lb);
+    }
+
+    #[test]
+    fn side_lobe_envelope_is_nan_for_a_non_positive_beamwidth_or_nan_angle() {
+        let e = side_lobe_envelope(1.0);
+        assert!(e.gain_at_deg(1.0, 0.0).is_nan());
+        assert!(e.gain_at_deg(1.0, -1.0).is_nan());
+        assert!(e.gain_at_deg(f64::NAN, 1.0).is_nan());
+        assert!(e.gain_at_deg(0.0, f64::NAN).is_nan());
+    }
+
+    #[test]
+    fn beam_ellipse_orientation_rotates_the_major_axis() {
+        let deg = 1f64.to_radians();
+        let e = BeamEllipse::new(("major", "minor"), 2.0 * deg, deg, 0.5, 90.0).unwrap();
+        assert_close(e.width_deg(0.5), 2.0, 1e-12);
+        assert_close(e.width_deg(0.5 + std::f64::consts::FRAC_PI_2), 1.0, 1e-12);
+        assert_close(e.width_deg(0.5 + std::f64::consts::PI), 2.0, 1e-12);
     }
 }

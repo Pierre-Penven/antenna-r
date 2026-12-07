@@ -147,6 +147,28 @@ fn hardware_limits_and_failed_elements_are_honoured() {
 }
 
 #[test]
+fn true_time_delay_quantises_only_the_phase_offsets() {
+    // With true time delay the steering is a delay, not a phase: the array
+    // quantises the offsets alone, and the synthesis must model it the same
+    // way or its gains disagree with the array built from its result.
+    let mut a = ula(16).with_phase_bits(Some(3)).unwrap();
+    a.steer(dir(10.0), SteeringMode::TrueTimeDelay);
+    let bounds = sector(3.0, 15.0, 3.0, -15.0);
+    let opts = SynthesisOptions {
+        coverage: CoverageLevel::Fixed(8.0),
+        iterations: 40,
+        ..Default::default()
+    };
+    let s = synthesize(&a, &bounds, &opts).unwrap();
+    let q = std::f64::consts::TAU / 8.0;
+    for (n, ph) in s.phases_rad.iter().enumerate() {
+        let steps = ph / q;
+        assert!((steps - steps.round()).abs() < 1e-6, "element {n}: {steps}");
+    }
+    check_gains(&a, &s, &bounds);
+}
+
+#[test]
 fn element_patterns_and_absolute_bounds_are_used() {
     let a = PhasedArray::new(
         CosineQ::new(2.0).unwrap(),
