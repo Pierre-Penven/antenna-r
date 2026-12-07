@@ -86,3 +86,21 @@ All notable changes to this project are documented here. The format follows
   invalid public `GridAxis` fields.
 - `Steered::point_at_clamped` with a `NaN` target corrupted the pointing; it is now ignored.
 - `Cargo.lock`: `pin-project-lite` 0.2.17 (yanked, via criterion) updated to 0.2.19.
+- `GridPattern::normalised_to_directivity` panicked for fewer than two θ edges or a zero node or
+  azimuth count; it now returns `InvalidParameter`.
+
+### Security
+- `GrdFile::parse` bounds the declared points by the input length (`MIN_BYTES_PER_POINT`,
+  `MIN_POINT_BUDGET`) as well as by `MAX_GRID_POINTS`: a 54-byte file could make it allocate
+  about 0.5 GiB.
+- `grd::table::parse_symmetric_cut` rejects a cut with a θ sample no record fills, as the θ/φ
+  table already did: records closer than the regularity tolerance silently replaced each other.
+- `GrdFile::parse` row limits use checked addition (`IS + IN` could overflow on 32-bit targets).
+- `GrdFile::to_grd_string` escapes header lines that would end the header (`++++`, embedded line
+  breaks) and writes non-finite fields as zero, so its output always reads back.
+- Counts derived from finite caller values are capped instead of overflowing, aborting on a
+  failed allocation or looping without end: `grating_lobes` (`MAX_SPACING_WAVELENGTHS`),
+  `find_peak` (`MAX_PEAK_SEARCH_POINTS`), `linear` / `rectangular` / `triangular` /
+  `concentric_rings` (`lattice::MAX_ELEMENTS`).
+- `tests/untrusted_input.rs`: every truncation and 9 000 garbled variants of valid GRD and CSV
+  files are rejected or read into patterns that honour the `GainPattern` contract.

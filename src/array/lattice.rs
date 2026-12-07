@@ -10,6 +10,10 @@ use geometry_r::math::Vec3;
 
 use crate::error::{Result, invalid, require_positive};
 
+/// Most elements a lattice generator builds (about four million, 100 MB of
+/// positions), so a wrong unit or count fails instead of exhausting memory.
+pub const MAX_ELEMENTS: usize = 1 << 22;
+
 fn require_count(name: &'static str, n: usize) -> Result<usize> {
     if n == 0 {
         Err(invalid(name, "must be at least 1"))
@@ -38,7 +42,7 @@ fn centred(mut points: Vec<Vec3>) -> Vec<Vec3> {
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-/// for `n = 0` or a non-positive spacing.
+/// for `n = 0`, more than [`MAX_ELEMENTS`] elements or a non-positive spacing.
 pub fn linear(n: usize, spacing_m: f64) -> Result<Vec<Vec3>> {
     rectangular(n, 1, spacing_m, 1.0)
 }
@@ -54,7 +58,8 @@ pub fn linear(n: usize, spacing_m: f64) -> Result<Vec<Vec3>> {
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-/// for a zero count or a non-positive spacing.
+/// for a zero count, more than [`MAX_ELEMENTS`] elements or a non-positive
+/// spacing.
 pub fn rectangular(nx: usize, ny: usize, dx_m: f64, dy_m: f64) -> Result<Vec<Vec3>> {
     lattice(nx, ny, dx_m, dy_m, 0.0)
 }
@@ -79,7 +84,13 @@ fn lattice(nx: usize, ny: usize, dx_m: f64, dy_m: f64, odd_row_shift: f64) -> Re
     require_count("ny", ny)?;
     require_positive("dx_m", dx_m)?;
     require_positive("dy_m", dy_m)?;
-    let mut points = Vec::with_capacity(nx * ny);
+    let n = nx.checked_mul(ny).filter(|n| *n <= MAX_ELEMENTS).ok_or_else(|| {
+        invalid(
+            "nx",
+            format!("{nx} × {ny} elements exceed the {MAX_ELEMENTS} supported"),
+        )
+    })?;
+    let mut points = Vec::with_capacity(n);
     for j in 0..ny {
         let shift = if j % 2 == 1 { odd_row_shift } else { 0.0 };
         for i in 0..nx {
@@ -95,7 +106,8 @@ fn lattice(nx: usize, ny: usize, dx_m: f64, dy_m: f64, odd_row_shift: f64) -> Re
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-/// for a non-positive spacing.
+/// for a non-positive spacing, or rings holding more than [`MAX_ELEMENTS`]
+/// elements in all.
 ///
 /// ```
 /// use antenna_r::array::lattice::concentric_rings;
@@ -108,7 +120,16 @@ pub fn concentric_rings(n_rings: usize, ring_spacing_m: f64, element_spacing_m: 
     let mut points = vec![Vec3::ZERO];
     for k in 1..=n_rings {
         let r = k as f64 * ring_spacing_m;
-        let count = ((TAU * r / element_spacing_m).round() as usize).max(1);
+        // Counted in floating point: a tiny element spacing must not
+        // saturate the count and exhaust memory.
+        let count = (TAU * r / element_spacing_m).round().max(1.0);
+        if points.len() as f64 + count > MAX_ELEMENTS as f64 {
+            return Err(invalid(
+                "n_rings",
+                format!("ring {k} takes the array past the {MAX_ELEMENTS} elements supported"),
+            ));
+        }
+        let count = count as usize;
         for i in 0..count {
             let (s, c) = (TAU * i as f64 / count as f64).sin_cos();
             points.push(Vec3::new(r * c, r * s, 0.0));
@@ -269,6 +290,36 @@ mod tests {
         assert!(matches!(
             concentric_rings(1, 1.0, -1.0),
             Err(AntennaError::InvalidParameter { .. })
+        ));
+    }
+
+    #[test]
+    fn lattices_beyond_the_element_limit_are_rejected() {
+        assert!(matches!(
+            linear(MAX_ELEMENTS + 1, 0.5),
+            Err(AntennaError::InvalidParameter { name: "nx", .. })
+        ));
+        // usize::MAX × 2 overflows: it used to wrap (release) or panic (debug).
+        assert!(matches!(
+            triangular(usize::MAX, 2, 0.5, 0.5),
+            Err(AntennaError::InvalidParameter { name: "nx", .. })
+        ));
+    }
+
+    #[test]
+    fn rings_beyond_the_element_limit_are_rejected() {
+        // A finite, positive spacing of 1e-300 m used to abort the process
+        // on a failed allocation.
+        assert!(matches!(
+            concentric_rings(1, 1.0, 1e-300),
+            Err(AntennaError::InvalidParameter { name: "n_rings", .. })
+        ));
+        // A first ring of exactly MAX_ELEMENTS elements leaves no room for
+        // the centre element.
+        let spacing = TAU / MAX_ELEMENTS as f64;
+        assert!(matches!(
+            concentric_rings(1, 1.0, spacing),
+            Err(AntennaError::InvalidParameter { name: "n_rings", .. })
         ));
     }
 

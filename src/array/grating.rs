@@ -8,6 +8,11 @@
 use crate::direction::Direction;
 use crate::error::{Result, invalid, require_positive};
 
+/// Longest lattice vector accepted, in wavelengths. The search visits
+/// `(4·|a|/λ + 3)²` lattice orders at most, so this caps it at about
+/// four million; real arrays are spaced below a few wavelengths.
+pub const MAX_SPACING_WAVELENGTHS: f64 = 512.0;
+
 /// Positions `(u, v)` of the visible grating lobes (main beam excluded).
 ///
 /// ```
@@ -19,8 +24,8 @@ use crate::error::{Result, invalid, require_positive};
 ///
 /// # Errors
 /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-/// for a non-positive wavelength or degenerate (collinear or non-finite)
-/// lattice vectors.
+/// for a non-positive wavelength, degenerate (collinear or non-finite)
+/// lattice vectors, or a vector longer than [`MAX_SPACING_WAVELENGTHS`].
 pub fn grating_lobes(a1: (f64, f64), a2: (f64, f64), wavelength_m: f64, scan: Direction) -> Result<Vec<(f64, f64)>> {
     let lambda = require_positive("wavelength_m", wavelength_m)?;
     let det = a1.0 * a2.1 - a1.1 * a2.0;
@@ -29,9 +34,7 @@ pub fn grating_lobes(a1: (f64, f64), a2: (f64, f64), wavelength_m: f64, scan: Di
     }
     let b1 = (a2.1 / det, -a2.0 / det);
     let b2 = (-a1.1 / det, a1.0 / det);
-    // |m| ≤ |Δu · a1| / λ ≤ 2 |a1| / λ, likewise for n.
-    let bound = |a: (f64, f64)| (2.0 * a.0.hypot(a.1) / lambda).floor() as i64 + 1;
-    let (m_max, n_max) = (bound(a1), bound(a2));
+    let (m_max, n_max) = (max_order("a1", a1, lambda)?, max_order("a2", a2, lambda)?);
     let (u0, v0) = (scan.u(), scan.v());
     let mut lobes = Vec::new();
     for m in -m_max..=m_max {
@@ -48,6 +51,21 @@ pub fn grating_lobes(a1: (f64, f64), a2: (f64, f64), wavelength_m: f64, scan: Di
         }
     }
     Ok(lobes)
+}
+
+/// Highest lattice order to search along `a`: `|m| ≤ |Δu · a| / λ ≤ 2 |a| / λ`.
+/// Checked in floating point first, so a tiny wavelength cannot overflow
+/// the order or make the search endless.
+fn max_order(name: &'static str, a: (f64, f64), lambda: f64) -> Result<i64> {
+    let wavelengths = a.0.hypot(a.1) / lambda;
+    if wavelengths <= MAX_SPACING_WAVELENGTHS {
+        Ok((2.0 * wavelengths).floor() as i64 + 1)
+    } else {
+        Err(invalid(
+            name,
+            format!("{wavelengths:.3e} wavelengths long, at most {MAX_SPACING_WAVELENGTHS} are supported"),
+        ))
+    }
 }
 
 /// Whether any grating lobe is visible (see [`grating_lobes`]).
@@ -106,5 +124,28 @@ mod tests {
         assert!(grating_lobes((f64::NAN, 0.0), (0.0, 1.0), 1.0, Direction::BORESIGHT).is_err());
         assert!(grating_lobes((1.0, 0.0), (0.0, 1.0), 0.0, Direction::BORESIGHT).is_err());
         assert!(has_grating_lobe((1.0, 0.0), (0.0, 1.0), -1.0, Direction::BORESIGHT).is_err());
+    }
+
+    #[test]
+    fn spacing_up_to_the_limit_is_searched() {
+        let lobes = grating_lobes((MAX_SPACING_WAVELENGTHS, 0.0), (0.0, 0.5), 1.0, Direction::BORESIGHT).unwrap();
+        // Visible orders |m| ≤ 512 except the main beam (m = 0).
+        assert_eq!(lobes.len(), 1024);
+    }
+
+    #[test]
+    fn spacing_beyond_the_limit_is_rejected_instead_of_overflowing() {
+        // λ = 1e-300 used to overflow the order (panic in debug, a wrong
+        // lobe in release); 600 λ would only take long.
+        for lambda in [1e-300, 1.0 / 600.0] {
+            assert!(matches!(
+                grating_lobes((1.0, 0.0), (0.0, 1.0), lambda, Direction::BORESIGHT),
+                Err(AntennaError::InvalidParameter { name: "a1", .. })
+            ));
+        }
+        assert!(matches!(
+            grating_lobes((0.5, 0.0), (0.0, 1e300), 1.0, Direction::BORESIGHT),
+            Err(AntennaError::InvalidParameter { name: "a2", .. })
+        ));
     }
 }

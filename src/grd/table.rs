@@ -33,6 +33,7 @@ pub fn parse_theta_phi_table(text: &str) -> Result<GridPattern> {
     let records = records::<3>(text)?;
     let thetas = regular_axis("theta", records.iter().map(|r| r[0]))?;
     let phis = regular_axis("phi", records.iter().map(|r| r[1]))?;
+    let grid = || format!("{} × {}", thetas.count, phis.count);
     // A complete grid has at least one record per point, so a grid larger
     // than the record count (e.g. samples along a diagonal) is incomplete:
     // reject it before allocating `thetas × phis` values.
@@ -41,7 +42,7 @@ pub fn parse_theta_phi_table(text: &str) -> Result<GridPattern> {
         .checked_mul(phis.count)
         .filter(|p| *p <= records.len() && *p <= MAX_GRID_POINTS);
     let Some(points) = points else {
-        return Err(incomplete(records.len(), &thetas, &phis));
+        return Err(incomplete(records.len(), &grid()));
     };
     let mut gains = vec![f64::NAN; points];
     for r in &records {
@@ -49,20 +50,24 @@ pub fn parse_theta_phi_table(text: &str) -> Result<GridPattern> {
         let j = index_on(&thetas, r[0]);
         gains[j * phis.count + i] = r[2];
     }
-    if gains.iter().any(|g| g.is_nan()) {
-        return Err(incomplete(records.len(), &thetas, &phis));
-    }
+    require_complete(&gains, records.len(), grid)?;
     GridPattern::new(GridType::ThetaPhi, phis, thetas, gains)
 }
 
-fn incomplete(records: usize, thetas: &GridAxis, phis: &GridAxis) -> AntennaError {
-    invalid(
-        "table",
-        format!(
-            "{records} records do not cover the {} × {} grid",
-            thetas.count, phis.count
-        ),
-    )
+/// Rejects a grid with a point that no record filled. With fewer distinct
+/// values than points this also catches values so close together (below the
+/// regularity tolerance) that they round onto the same point: one record
+/// would silently replace another.
+fn require_complete(gains: &[f64], records: usize, grid: impl FnOnce() -> String) -> Result<()> {
+    if gains.iter().any(|g| g.is_nan()) {
+        Err(incomplete(records, &grid()))
+    } else {
+        Ok(())
+    }
+}
+
+fn incomplete(records: usize, grid: &str) -> AntennaError {
+    invalid("table", format!("{records} records do not cover the {grid} grid"))
 }
 
 /// Parses a rotationally symmetric cut of `θ_deg, gain_dBi` records on a
@@ -84,6 +89,7 @@ pub fn parse_symmetric_cut(text: &str) -> Result<GridPattern> {
     for r in &records {
         gains[index_on(&thetas, r[0])] = r[1];
     }
+    require_complete(&gains, records.len(), || format!("{}-sample", thetas.count))?;
     let phi = GridAxis::new(0.0, 0.0, 1)?;
     GridPattern::new(GridType::ThetaPhi, phi, thetas, gains)
 }
@@ -242,5 +248,16 @@ mod tests {
         // Single-sample cut: a constant pattern at θ = 0 only.
         let single = parse_symmetric_cut("0 5\n").unwrap();
         assert_eq!(single.gain_dbi(Direction::BORESIGHT), 5.0);
+    }
+
+    #[test]
+    fn symmetric_cut_rejects_samples_that_round_onto_one_grid_point() {
+        // 1e-8° lies within the regularity tolerance of θ = 0, so it used to
+        // overwrite the 10 dBi boresight sample and leave a gap.
+        let err = parse_symmetric_cut("0 10\n1e-8 9\n3e-7 8\n").unwrap_err();
+        assert!(
+            matches!(&err, AntennaError::InvalidParameter { name: "table", reason } if reason.contains("3-sample")),
+            "{err:?}"
+        );
     }
 }

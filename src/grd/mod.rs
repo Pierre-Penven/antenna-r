@@ -316,13 +316,24 @@ impl GridPattern {
     ///
     /// # Errors
     /// [`AntennaError::InvalidParameter`](crate::AntennaError::InvalidParameter)
-    /// if the integral is not finite.
+    /// for fewer than two `θ` edges, a zero node or azimuth count (where
+    /// [`mean_gain_db_piecewise`] would panic), or if the integral is not
+    /// finite.
     pub fn normalised_to_directivity(
         self,
         theta_edges_rad: &[f64],
         nodes_per_interval: usize,
         n_phi: usize,
     ) -> Result<Self> {
+        if theta_edges_rad.len() < 2 {
+            return Err(invalid("theta_edges_rad", "needs at least two edges"));
+        }
+        if nodes_per_interval == 0 {
+            return Err(invalid("nodes_per_interval", "must be at least 1"));
+        }
+        if n_phi == 0 {
+            return Err(invalid("n_phi", "must be at least 1"));
+        }
         let mean = mean_gain_db_piecewise(&self, theta_edges_rad, nodes_per_interval, n_phi);
         if !mean.is_finite() {
             return Err(invalid("gain_dbi", format!("power integral is not finite ({mean} dB)")));
@@ -596,6 +607,22 @@ mod tests {
             .with_out_of_grid(OutOfGrid::Nan)
             .unwrap();
         assert!(empty.normalised_to_directivity(&[0.0, PI], 4, 4).is_err());
+    }
+
+    #[test]
+    fn directivity_normalisation_rejects_integration_parameters_that_would_panic() {
+        let p = theta_phi_isotropic(350.0, 36, 7.0);
+        let cases: [(&[f64], usize, usize, &str); 3] = [
+            (&[0.0], 4, 4, "theta_edges_rad"),
+            (&[0.0, PI], 0, 4, "nodes_per_interval"),
+            (&[0.0, PI], 4, 0, "n_phi"),
+        ];
+        for (edges, nodes, n_phi, expected) in cases {
+            assert!(matches!(
+                p.clone().normalised_to_directivity(edges, nodes, n_phi),
+                Err(AntennaError::InvalidParameter { name, .. }) if name == expected
+            ));
+        }
     }
 
     #[test]

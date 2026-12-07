@@ -25,8 +25,9 @@
 //! differently.
 //!
 //! The input is treated as untrusted: every count is checked, the total
-//! number of points is capped by [`MAX_GRID_POINTS`], and malformed input
-//! returns [`AntennaError::Parse`] with the line number, never a panic.
+//! number of points is capped by [`MAX_GRID_POINTS`] and by the length of
+//! the input (see [`GrdFile::parse`]), and malformed input returns
+//! [`AntennaError::Parse`] with the line number, never a panic.
 
 use std::fmt::Write as _;
 
@@ -39,6 +40,16 @@ use crate::pattern::GainPattern;
 pub const MAX_GRID_POINTS: usize = 1 << 24;
 /// Largest number of field sets accepted in one file.
 pub const MAX_SETS: usize = 4096;
+/// Fewest input bytes per declared grid point, on average over the file.
+/// A present point takes a line of at least four numbers (8 bytes), so this
+/// admits `KLIMIT` grids that omit up to three quarters of their points
+/// while a parse holds at most 16 bytes of fields per input byte.
+pub const MIN_BYTES_PER_POINT: usize = 2;
+/// Points a file may declare whatever its length, so tiny grids always parse.
+pub const MIN_POINT_BUDGET: usize = 4096;
+
+/// First characters of the line that ends the header.
+const HEADER_END: &str = "++++";
 
 /// Field components stored in a file (`ICOMP`). Only the codes whose total
 /// power can be computed are supported.
@@ -133,11 +144,18 @@ impl GrdFile {
     /// assert!((p.gain_dbi(Direction::BORESIGHT) - 20.0).abs() < 1e-12); // |F1|² = 100
     /// ```
     ///
+    /// A file may declare at most [`MAX_GRID_POINTS`] points over all its
+    /// sets, and at most one per [`MIN_BYTES_PER_POINT`] bytes of input
+    /// (or [`MIN_POINT_BUDGET`], whichever is larger). The second limit
+    /// keeps memory proportional to the input: a few header lines cannot
+    /// make the parser allocate a huge grid.
+    ///
     /// # Errors
     /// [`AntennaError::Parse`] for malformed or truncated input or counts
     /// beyond the limits; [`AntennaError::UnsupportedFormat`] for `KTYPE ≠ 1`
     /// or unsupported `ICOMP` / `IGRID` codes.
     pub fn parse(text: &str) -> Result<Self> {
+        let point_budget = MAX_GRID_POINTS.min((text.len() / MIN_BYTES_PER_POINT).max(MIN_POINT_BUDGET));
         let mut lines = Lines::new(text);
         let header = lines.header()?;
         let mut ktype = [0];
@@ -164,7 +182,7 @@ impl GrdFile {
         let mut sets = Vec::with_capacity(nset);
         let mut total_points = 0usize;
         for centre in centres {
-            let set = lines.set(centre, ncomp, &mut total_points)?;
+            let set = lines.set(centre, ncomp, point_budget, &mut total_points)?;
             sets.push(set);
         }
         Ok(Self {
@@ -176,14 +194,22 @@ impl GrdFile {
     }
 
     /// Writes the file in TICRA ASCII format (`KLIMIT = 0`, `NCOMP = 2`,
-    /// beam centres 0). Missing points are written as zero fields.
+    /// beam centres 0). Missing or non-finite field values are written as
+    /// zero fields.
+    ///
+    /// Header entries are written one line each: line breaks inside an
+    /// entry split it, and a line starting with `++++` gets a leading
+    /// space, so no header text can end the header early and change how
+    /// the file reads.
     #[must_use]
     pub fn to_grd_string(&self) -> String {
+        // `writeln!` into a `String` cannot fail.
         let mut s = String::new();
-        for h in &self.header {
-            let _ = writeln!(s, "{h}");
+        for line in self.header.iter().flat_map(|h| h.lines()) {
+            let guard = if line.starts_with(HEADER_END) { " " } else { "" };
+            let _ = writeln!(s, "{guard}{line}");
         }
-        let _ = writeln!(s, "++++");
+        let _ = writeln!(s, "{HEADER_END}");
         let _ = writeln!(s, "1");
         let _ = writeln!(
             s,
@@ -199,8 +225,7 @@ impl GrdFile {
             let _ = writeln!(s, "{:E} {:E} {:E} {:E}", set.x.start, set.y.start, set.x.end, set.y.end);
             let _ = writeln!(s, "{} {} 0", set.x.count, set.y.count);
             for (a, b) in set.f1.iter().zip(&set.f2) {
-                let z = |c: &Complex| if c.re.is_nan() { Complex::default() } else { *c };
-                let (a, b) = (z(a), z(b));
+                let (a, b) = (finite_or_zero(*a), finite_or_zero(*b));
                 let _ = writeln!(s, "{:E} {:E} {:E} {:E}", a.re, a.im, b.re, b.im);
             }
         }
@@ -259,6 +284,16 @@ impl GrdFile {
             .map(|(a, b)| rf_r::db::to_db(self.components.total_power(*a, *b)))
             .collect();
         GridPattern::new(self.grid, set.x, set.y, gains)
+    }
+}
+
+/// The field value when both parts are finite, else a zero field (written
+/// for missing points, and readable back unlike `NaN` or `inf`).
+fn finite_or_zero(c: Complex) -> Complex {
+    if c.re.is_finite() && c.im.is_finite() {
+        c
+    } else {
+        Complex::ZERO
     }
 }
 
@@ -325,7 +360,7 @@ impl<'a> Lines<'a> {
         let mut header = Vec::new();
         loop {
             let (_, l) = self.next_line()?;
-            if l.starts_with("++++") {
+            if l.starts_with(HEADER_END) {
                 return Ok(header);
             }
             header.push(l.to_string());
@@ -364,7 +399,8 @@ impl<'a> Lines<'a> {
         Ok(line)
     }
 
-    fn set(&mut self, centre: [i64; 2], ncomp: usize, total_points: &mut usize) -> Result<GrdSet> {
+    /// Reads one set; `point_budget` caps the points of all sets so far.
+    fn set(&mut self, centre: [i64; 2], ncomp: usize, point_budget: usize, total_points: &mut usize) -> Result<GrdSet> {
         let mut limits = [0.0; 4];
         let limits_line = self.reals(&mut limits)?;
         let [xs, ys, xe, ye] = limits;
@@ -376,10 +412,13 @@ impl<'a> Lines<'a> {
         let points = nx
             .checked_mul(ny)
             .and_then(|p| p.checked_add(*total_points))
-            .filter(|p| *p <= MAX_GRID_POINTS)
+            .filter(|p| *p <= point_budget)
             .ok_or_else(|| AntennaError::Parse {
                 line,
-                reason: format!("grid too large (more than {MAX_GRID_POINTS} points)"),
+                reason: format!(
+                    "grid too large: {nx} × {ny} points exceed the {point_budget} allowed for this input \
+                     (at most {MAX_GRID_POINTS}, one per {MIN_BYTES_PER_POINT} bytes)"
+                ),
             })?;
         *total_points = points;
         let limited = match klimit {
@@ -418,9 +457,8 @@ impl<'a> Lines<'a> {
         };
         let first = usize::try_from(is).ok().filter(|v| *v >= 1).ok_or_else(bad)? - 1;
         let count = usize::try_from(n).map_err(|_| bad())?;
-        if first + count > nx {
-            return Err(bad());
-        }
+        // Checked: on 32-bit targets `first + count` can overflow `usize`.
+        first.checked_add(count).filter(|end| *end <= nx).ok_or_else(bad)?;
         Ok((first, count))
     }
 
@@ -639,5 +677,89 @@ mod tests {
         file.sets[0].f1[1] = MISSING;
         let back = GrdFile::parse(&file.to_grd_string()).unwrap();
         assert_eq!(back.sets[0].f1[1], Complex::default());
+    }
+
+    fn is_too_large(result: &Result<GrdFile>) -> bool {
+        matches!(result, Err(AntennaError::Parse { line: 7, reason }) if reason.contains("too large"))
+    }
+
+    /// One-row `KLIMIT` file of `nx` columns holding a single point, its
+    /// header padded so the whole text is `len` bytes long.
+    fn one_point_row(nx: usize, len: usize) -> String {
+        let body = format!("++++\n1\n1 1 2 1\n0 0\n0 0 1 1\n{nx} 1 1\n1 1\n1 0 0 0\n");
+        let header = "h".repeat(len - body.len() - 1);
+        let text = format!("{header}\n{body}");
+        assert_eq!(text.len(), len);
+        text
+    }
+
+    #[test]
+    fn short_file_declaring_a_huge_grid_is_rejected_before_allocation() {
+        // 54 valid bytes used to yield 2^24 points (≈ 0.5 GiB of fields).
+        let text = "h\n++++\n1\n1 1 2 1\n0 0\n0 0 1 1\n16777216 1 1\n1 1\n1 0 0 0\n";
+        assert!(is_too_large(&GrdFile::parse(text)));
+        // Truncated after the counts: rejected before the fields are allocated.
+        assert!(is_too_large(&GrdFile::parse(
+            "h\n++++\n1\n1 1 2 1\n0 0\n0 0 1 1\n4096 4096 0\n"
+        )));
+    }
+
+    #[test]
+    fn any_file_may_declare_the_minimum_point_budget() {
+        let at_floor = GrdFile::parse(&one_point_row(MIN_POINT_BUDGET, 100)).unwrap();
+        assert_eq!(at_floor.sets[0].f1.len(), MIN_POINT_BUDGET);
+        assert_eq!(at_floor.sets[0].f1[0], Complex::new(1.0, 0.0));
+        assert!(at_floor.sets[0].f1[1].re.is_nan());
+        assert!(is_too_large(&GrdFile::parse(&one_point_row(MIN_POINT_BUDGET + 1, 100))));
+    }
+
+    #[test]
+    fn point_budget_grows_with_the_input_length() {
+        let len = 20_000;
+        let budget = len / MIN_BYTES_PER_POINT;
+        assert!(budget > MIN_POINT_BUDGET);
+        assert_eq!(
+            GrdFile::parse(&one_point_row(budget, len)).unwrap().sets[0].f1.len(),
+            budget
+        );
+        assert!(is_too_large(&GrdFile::parse(&one_point_row(budget + 1, len))));
+    }
+
+    #[test]
+    fn point_budget_counts_the_points_of_every_set() {
+        // Two sets of 3 000 points: each fits the floor, together they need
+        // the input length, which a complete file provides.
+        let set = format!("0 0 1 1\n3000 1 0\n{}", "1 0 0 0\n".repeat(3000));
+        let text = format!("h\n++++\n1\n2 1 2 1\n0 0\n0 0\n{set}{set}");
+        assert_eq!(GrdFile::parse(&text).unwrap().sets.len(), 2);
+        // Two empty-row sets of 4 000 points each: the second one exceeds
+        // the budget of this short input.
+        let short = "h\n++++\n1\n2 1 2 1\n0 0\n0 0\n0 0 1 1\n4000 1 1\n1 0\n0 0 1 1\n4000 1 1\n1 0\n";
+        assert!(matches!(
+            GrdFile::parse(short),
+            Err(AntennaError::Parse { line: 11, reason }) if reason.contains("too large")
+        ));
+    }
+
+    #[test]
+    fn writer_keeps_header_text_from_ending_the_header() {
+        let mut file = GrdFile::parse(SIMPLE).unwrap();
+        file.header = vec!["title\n++++\n1\n1 1 2 1".into(), "++++ not the end".into()];
+        let back = GrdFile::parse(&file.to_grd_string()).unwrap();
+        assert_eq!(back.sets, file.sets);
+        assert_eq!(back.header, ["title", " ++++", "1", "1 1 2 1", " ++++ not the end"]);
+    }
+
+    #[test]
+    fn writer_zeroes_non_finite_field_values() {
+        let mut file = GrdFile::parse(SIMPLE).unwrap();
+        file.sets[0].f1[0] = Complex::new(1.0, f64::NAN);
+        file.sets[0].f1[1] = Complex::new(f64::INFINITY, 0.0);
+        file.sets[0].f2[2] = Complex::new(0.0, f64::NEG_INFINITY);
+        let back = GrdFile::parse(&file.to_grd_string()).unwrap();
+        assert_eq!(back.sets[0].f1[0], Complex::ZERO);
+        assert_eq!(back.sets[0].f1[1], Complex::ZERO);
+        assert_eq!(back.sets[0].f2[2], Complex::ZERO);
+        assert_eq!(back.sets[0].f1[3], file.sets[0].f1[3]);
     }
 }

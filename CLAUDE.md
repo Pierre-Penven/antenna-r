@@ -239,7 +239,7 @@ and `ICOMP` definitions quoted in `grd/ticra.rs` and ADR 0003). Confirm other
 | ANT-GRD-03 | Field components (`ICOMP`): linear θ/φ (1), RHCP/LHCP (2), linear co/cx Ludwig-3 (3) at minimum; total gain = `|E1|² + |E2|²`. Keep both components for later co/cross-polar support. Field normalisation follows GRASP (`10·log10|E|²` = dBi when power-normalised to 4π); document and allow a user offset or **re-normalisation by directivity integration** (ANT-CORE-06). |
 | ANT-GRD-04 | Build a `GridPattern` from the parsed set: precompute gain (dB) on the grid, bilinear interpolation in grid coordinates, interpolation done in dB by default (configurable: dB or linear power). Optional bicubic later. Constant-time cell lookup (regular grid), no allocation at evaluation. |
 | ANT-GRD-05 | Outside the grid: configurable policy `Floor(dBi)` (default: grid minimum), `Clamp` (nearest edge), or `NaN`. Periodicity in φ / azimuth is handled (no seam at 0/2π). |
-| ANT-GRD-06 | Robust parsing of untrusted files: no panics on malformed input, explicit size limits (NX·NY·NSET), line numbers in `AntennaError::Parse`, Fortran-style numbers (`1.0D+01`, missing exponent letter). Fuzz-style tests on truncated/garbled files. |
+| ANT-GRD-06 | Robust parsing of untrusted files: no panics on malformed input, explicit size limits (NX·NY·NSET, and declared points proportional to the input length), line numbers in `AntennaError::Parse`, Fortran-style numbers (`1.0D+01`, missing exponent letter). Fuzz-style tests on truncated/garbled files (`tests/untrusted_input.rs`). |
 | ANT-GRD-07 | Writer: export any `GainPattern` to a GRD grid (θ/φ or u/v) so round-trip tests and external tools can consume crate patterns. |
 | ANT-GRD-08 | Simple tabular input as a second source: CSV of (θ_deg, φ_deg, gain_dBi) on a regular grid, and 1-D cuts (θ, gain) assumed rotationally symmetric. Same `GridPattern` result. |
 
@@ -325,7 +325,8 @@ src/
   frames.rs        SatelliteFrame / LocalFrame integration
   batch.rs         par::* (feature `parallel`)
 benches/           criterion benches per family
-tests/             scenarios.rs (end-to-end), contract.rs (GainPattern contract on every model, §7)
+tests/             scenarios.rs (end-to-end), contract.rs (GainPattern contract on every model, §7),
+                   untrusted_input.rs (truncated / garbled GRD and CSV files)
 examples/          dish_pattern.rs, grd_lookup.rs, steered_dish.rs, phased_array_scan.rs
 docs/              arc42/, c4/, technical-design.md, adr/
 ```

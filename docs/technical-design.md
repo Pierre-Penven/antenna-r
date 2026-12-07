@@ -116,13 +116,25 @@ Library: no logging, metrics or health checks. Failure modes are returned as `An
 ## 9. Security
 
 Pattern files are untrusted input. The GRD parser bounds the total number of points
-(`MAX_GRID_POINTS` = 2²⁴) and sets (`MAX_SETS` = 4096), rejects non-finite numbers and
-out-of-range counts, and never indexes with unchecked file values. The CSV reader checks the
-grid size against the record count and `MAX_GRID_POINTS` before allocating (a few records on the
-diagonal of a huge regular grid are rejected, not allocated). Sizes computed from caller values
-(grid point counts, kernel table samples) use checked or floating-point arithmetic, so no finite
-input overflows or allocates without bound (`MAX_TABLE_SAMPLES` for kernels). `unsafe` is
-forbidden. `cargo audit` runs in CI; Dependabot watches dependencies.
+(`MAX_GRID_POINTS` = 2²⁴) and sets (`MAX_SETS` = 4096), and also ties the points to the input
+length (one per `MIN_BYTES_PER_POINT` = 2 bytes, at least `MIN_POINT_BUDGET` = 4096), so a few
+header lines cannot make it allocate a huge grid: memory stays proportional to the input. It
+rejects non-finite numbers and out-of-range counts, and never indexes with unchecked file values.
+The CSV reader checks the grid size against the record count and `MAX_GRID_POINTS` before
+allocating (a few records on the diagonal of a huge regular grid are rejected, not allocated), and
+rejects tables and cuts in which a grid point has no record (records that round onto the same
+point would otherwise replace each other silently). The GRD writer cannot be steered by its
+input: header lines that would end the header are escaped and non-finite fields are written as
+zero. `tests/untrusted_input.rs` feeds every truncation and thousands of garbled variants of
+valid files to the readers.
+
+Sizes computed from caller values (grid point counts, kernel table samples, lattice elements,
+grating-lobe orders, peak-search grids) use checked or floating-point arithmetic against a cap
+(`MAX_TABLE_SAMPLES`, `lattice::MAX_ELEMENTS`, `grating::MAX_SPACING_WAVELENGTHS`,
+`analysis::MAX_PEAK_SEARCH_POINTS`), so no finite input overflows, allocates without bound or
+starts an endless loop. Counts the caller gives directly (`samples`, `n_phi`, Gauss–Legendre
+nodes) are taken as the amount of work asked for. `unsafe` is forbidden. `cargo audit` runs in
+CI; Dependabot watches dependencies.
 
 ## 10. Known limitations
 
