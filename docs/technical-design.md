@@ -46,6 +46,9 @@ No persistence. Key in-memory structures:
   amplitudes, projections `r_n·û0` and phases. `array_factor` sums the element terms in four
   partial sums over `as_chunks::<4>()` with `math::branch_free_sin_cos`, so the loop vectorises;
   a phase beyond 10⁶ rad redoes the sum in order with `f64::sin_cos` (ADR 0008).
+  Every per-element list is behind an `Arc` too (ADR 0009): a copy costs no list, and steering it
+  replaces its projection `r_n · û0` alone, or its phases as well with phase shifters. Changing the
+  taper, failures or errors of a copy leaves the original as it was.
 - `Steered<P>`: pattern, mount, limits, axes, roll, bias and the combined rotation matrix.
 
 ## 4. Interfaces

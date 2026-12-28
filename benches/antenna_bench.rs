@@ -89,6 +89,22 @@ fn arrays(c: &mut Criterion) {
     });
 }
 
+/// A beam of a 1024-element array: a copy steered by true time delay.
+fn steering(c: &mut Criterion) {
+    let d = rf_r::fspl::wavelength_m(FREQ_HZ) / 2.0;
+    let pos = rectangular(32, 32, d, d).unwrap();
+    let mut base = PhasedArray::new(CosineQ::new(1.2).unwrap(), &pos, FREQ_HZ).unwrap();
+    base.steer(Direction::BORESIGHT, SteeringMode::TrueTimeDelay);
+    let target = Direction::from_theta_phi(0.3, 0.5);
+    c.bench_function("steer_a_copy_of_1024_elements", |b| {
+        b.iter(|| {
+            let mut beam = black_box(&base).clone();
+            beam.steer(black_box(target), SteeringMode::TrueTimeDelay);
+            beam
+        });
+    });
+}
+
 /// 400-element natural beam: the exact sum against the shift-invariant kernel.
 fn kernel(c: &mut Criterion) {
     let d = rf_r::fspl::wavelength_m(FREQ_HZ) / 2.0;
@@ -106,5 +122,5 @@ fn kernel(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, parabolic, grid, steered, arrays, kernel);
+criterion_group!(benches, parabolic, grid, steered, arrays, steering, kernel);
 criterion_main!(benches);
