@@ -101,6 +101,7 @@ None: the crate is compiled into the caller's binary. CI runs on GitHub Actions
 - [ADR 0005](../adr/0005-grd-interpolation-and-out-of-grid-policy.md): GRD interpolation and out-of-grid policy.
 - [ADR 0006](../adr/0006-itu-r-patterns-from-latest-editions.md): ITU-R patterns from the latest editions.
 - [ADR 0008](../adr/0008-branch-free-sine-and-cosine-in-the-array-factor.md): branch-free sine and cosine in the array factor.
+- [ADR 0009](../adr/0009-per-element-values-shared-between-beams.md): per-element values shared between beams.
 
 ## 10. Quality requirements
 

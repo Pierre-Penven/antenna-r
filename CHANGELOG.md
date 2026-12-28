@@ -47,6 +47,9 @@ All notable changes to this project are documented here. The format follows
   reduction and polynomials, within 1e-15 of `f64::sin_cos` up to 10⁶ rad), so the loop vectorises:
   `phased_array_1024_elements_1k_dirs` 12.7 → 3.2 ms, `array_400_exact_gain` 4.14 → 1.26 µs.
   Phases beyond 10⁶ rad fall back to `f64::sin_cos`. Results change by rounding only (ADR 0008).
+- Steering a copy of a `PhasedArray` is 14 times faster (7.6 → 0.54 µs) for 1 024 elements by true time delay: copies share their
+  per-element values, and steering replaces only what depends on the direction. Gains change by
+  rounding only (ADR 0009).
 - Synthesis with a maximised coverage level aims at the power mean of the coverage gains (was the
   median) and keeps shaping until the weakest sample reaches it: a coverage-only goal far wider
   than the start beam is now filled instead of being returned unchanged as "feasible".
