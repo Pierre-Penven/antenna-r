@@ -96,6 +96,15 @@ fn steering(c: &mut Criterion) {
     let mut base = PhasedArray::new(CosineQ::new(1.2).unwrap(), &pos, FREQ_HZ).unwrap();
     base.steer(Direction::BORESIGHT, SteeringMode::TrueTimeDelay);
     let target = Direction::from_theta_phi(0.3, 0.5);
+    let mut beam = base.clone();
+    beam.steer(target, SteeringMode::TrueTimeDelay);
+    c.bench_function("gain_of_1024_elements_at_the_steering_direction", |b| {
+        b.iter(|| black_box(&beam).gain_dbi_at(black_box(target), FREQ_HZ));
+    });
+    let near = Direction::from_theta_phi(0.3001, 0.5);
+    c.bench_function("gain_of_1024_elements_next_to_it", |b| {
+        b.iter(|| black_box(&beam).gain_dbi_at(black_box(near), FREQ_HZ));
+    });
     c.bench_function("steer_a_copy_of_1024_elements", |b| {
         b.iter(|| {
             let mut beam = black_box(&base).clone();

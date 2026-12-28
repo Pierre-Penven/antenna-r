@@ -102,6 +102,7 @@ None: the crate is compiled into the caller's binary. CI runs on GitHub Actions
 - [ADR 0006](../adr/0006-itu-r-patterns-from-latest-editions.md): ITU-R patterns from the latest editions.
 - [ADR 0008](../adr/0008-branch-free-sine-and-cosine-in-the-array-factor.md): branch-free sine and cosine in the array factor.
 - [ADR 0009](../adr/0009-per-element-values-shared-between-beams.md): per-element values shared between beams.
+- [ADR 0010](../adr/0010-the-array-factor-towards-the-steering-direction-without-a-sum.md): the array factor towards the steering direction without a sum.
 
 ## 10. Quality requirements
 
