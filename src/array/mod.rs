@@ -62,19 +62,22 @@ pub struct PhasedArray<E> {
     element: E,
     geometry: Arc<Geometry>,
     design_freq_hz: f64,
-    taper: Vec<f64>,
-    excitation_phase_rad: Vec<f64>,
-    failed: Vec<bool>,
-    amp_errors_db: Vec<f64>,
-    phase_errors_rad: Vec<f64>,
+    // One value per element, shared by the clones: a beam steered from a copy
+    // owns only what its direction changes (ADR 0009).
+    taper: Arc<[f64]>,
+    excitation_phase_rad: Arc<[f64]>,
+    failed: Arc<[bool]>,
+    amp_errors_db: Arc<[f64]>,
+    phase_errors_rad: Arc<[f64]>,
     phase_bits: Option<u8>,
     steering: Direction,
     mode: SteeringMode,
     floor_dbi: f64,
-    // Derived state, rebuilt by `rebuild`.
-    amplitude: Vec<f64>,
-    projection: Vec<f64>,
-    phase: Vec<f64>,
+    // Derived state, rebuilt by `rebuild`; steering replaces the projection
+    // and, for phase shifters, the phase.
+    amplitude: Arc<[f64]>,
+    projection: Arc<[f64]>,
+    phase: Arc<[f64]>,
     power: f64,
 }
 
@@ -195,18 +198,18 @@ impl<E: GainPattern> PhasedArray<E> {
                 z: positions.iter().map(|p| p.z).collect(),
             }),
             design_freq_hz: require_positive("design_freq_hz", design_freq_hz)?,
-            taper: vec![1.0; n],
-            excitation_phase_rad: vec![0.0; n],
-            failed: vec![false; n],
-            amp_errors_db: vec![0.0; n],
-            phase_errors_rad: vec![0.0; n],
+            taper: vec![1.0; n].into(),
+            excitation_phase_rad: vec![0.0; n].into(),
+            failed: vec![false; n].into(),
+            amp_errors_db: vec![0.0; n].into(),
+            phase_errors_rad: vec![0.0; n].into(),
             phase_bits: None,
             steering: Direction::BORESIGHT,
             mode: SteeringMode::Phase,
             floor_dbi: DEFAULT_FLOOR_DBI,
-            amplitude: Vec::new(),
-            projection: Vec::new(),
-            phase: Vec::new(),
+            amplitude: Arc::default(),
+            projection: Arc::default(),
+            phase: Arc::default(),
             power: 0.0,
         };
         array.rebuild()?;
@@ -253,7 +256,7 @@ impl<E: GainPattern> PhasedArray<E> {
         if amplitudes.iter().any(|a| !(a.is_finite() && *a >= 0.0)) {
             return Err(invalid("amplitudes", "must be finite and ≥ 0"));
         }
-        self.taper = amplitudes.to_vec();
+        self.taper = amplitudes.into();
         self.rebuild()?;
         Ok(self)
     }
@@ -288,7 +291,7 @@ impl<E: GainPattern> PhasedArray<E> {
         if phases_rad.iter().any(|p| !p.is_finite()) {
             return Err(invalid("phases_rad", "must be finite"));
         }
-        self.excitation_phase_rad = phases_rad.to_vec();
+        self.excitation_phase_rad = phases_rad.into();
         self.with_amplitudes(amplitudes)
     }
 
@@ -353,7 +356,7 @@ impl<E: GainPattern> PhasedArray<E> {
                 .get_mut(i)
                 .ok_or_else(|| AntennaError::OutOfRange(format!("element {i} of {}", self.len())))? = true;
         }
-        self.failed = failed;
+        self.failed = failed.into();
         self.rebuild()?;
         Ok(self)
     }
@@ -370,8 +373,8 @@ impl<E: GainPattern> PhasedArray<E> {
         if amplitude_db.iter().chain(phase_rad).any(|v| !v.is_finite()) {
             return Err(invalid("errors", "must be finite"));
         }
-        self.amp_errors_db = amplitude_db.to_vec();
-        self.phase_errors_rad = phase_rad.to_vec();
+        self.amp_errors_db = amplitude_db.into();
+        self.phase_errors_rad = phase_rad.into();
         self.rebuild()?;
         Ok(self)
     }
@@ -420,9 +423,15 @@ impl<E: GainPattern> PhasedArray<E> {
     /// assert!((a.gain_dbi_at(squinted, 1.1 * f0) - 10.0 * 16f64.log10()).abs() < 1e-9);
     /// ```
     pub fn steer(&mut self, target: Direction, mode: SteeringMode) {
+        // With true time delay the phases do not depend on the direction:
+        // those of the last delay steering hold.
+        let phases_hold = (self.mode, mode) == (SteeringMode::TrueTimeDelay, SteeringMode::TrueTimeDelay);
         self.steering = target;
         self.mode = mode;
-        self.update_phases();
+        self.update_projection();
+        if !phases_hold {
+            self.update_phases();
+        }
     }
 
     /// Taper efficiency `(Σa)² / (N Σa²)` of the radiated amplitudes over
@@ -496,31 +505,42 @@ impl<E: GainPattern> PhasedArray<E> {
         self.amplitude = self
             .taper
             .iter()
-            .zip(&self.failed)
-            .zip(&self.amp_errors_db)
+            .zip(&*self.failed)
+            .zip(&*self.amp_errors_db)
             .map(|((a, f), e)| if *f { 0.0 } else { a * rf_r::db::amplitude_from_db(*e) })
             .collect();
         self.power = self.amplitude.iter().map(|a| a * a).sum();
         if self.power <= 0.0 {
             return Err(invalid("amplitudes", "no radiating element"));
         }
+        self.update_projection();
         self.update_phases();
         Ok(())
     }
 
-    fn update_phases(&mut self) {
+    /// `r_n · û0` of each element (m).
+    fn update_projection(&mut self) {
         let (u0, v0, w0) = (self.steering.u(), self.steering.v(), self.steering.w());
         let g = &*self.geometry;
-        self.projection = (0..self.taper.len())
-            .map(|n| g.x[n].mul_add(u0, g.y[n].mul_add(v0, g.z[n] * w0)))
-            .collect();
+        // Plain products, as in the array factor: without a fused
+        // multiply-add in the target, `mul_add` is a function call per element.
+        self.projection =
+            g.x.iter()
+                .zip(&g.y)
+                .zip(&g.z)
+                .map(|((x, y), z)| x * u0 + y * v0 + z * w0)
+                .collect();
+    }
+
+    /// Phase of each element (rad), from the projection for phase shifters.
+    fn update_phases(&mut self) {
         let k0 = wavenumber(self.design_freq_hz);
         let bits = self.phase_bits;
         self.phase = self
             .projection
             .iter()
-            .zip(&self.excitation_phase_rad)
-            .zip(&self.phase_errors_rad)
+            .zip(&*self.excitation_phase_rad)
+            .zip(&*self.phase_errors_rad)
             .map(|((p, x), e)| {
                 // Phase shifters set the total phase (steering + offset);
                 // true time delay steers by delay, the offset stays a phase.
@@ -824,6 +844,55 @@ mod tests {
         assert_eq!(ula(2).design_freq_hz(), F);
     }
 
+    #[test]
+    fn a_resteered_copy_gives_the_gains_of_an_array_steered_afresh() {
+        let modes = [SteeringMode::Phase, SteeringMode::TrueTimeDelay];
+        let to = |deg: f64| Direction::from_theta_phi(deg.to_radians(), 0.7);
+        for bits in [None, Some(3)] {
+            for (first, then) in modes.iter().flat_map(|a| modes.iter().map(move |b| (*a, *b))) {
+                let base = uneven(40, first).with_phase_bits(bits).unwrap();
+                let mut beam = base.clone();
+                beam.steer(to(25.0), then);
+                // The same array, every derived value found again.
+                let mut afresh = base.clone();
+                afresh.steering = to(25.0);
+                afresh.mode = then;
+                afresh.rebuild().unwrap();
+                assert_eq!(beam, afresh, "{first:?} then {then:?}, {bits:?} bits");
+                for f in [0.9 * F, F] {
+                    assert_eq!(beam.gain_dbi_at(to(10.0), f), afresh.gain_dbi_at(to(10.0), f));
+                }
+                // The array it was copied from has not moved.
+                assert_eq!(base, uneven(40, first).with_phase_bits(bits).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn beams_by_delay_share_everything_but_their_projection() {
+        let base = uneven(40, SteeringMode::TrueTimeDelay);
+        let target = Direction::from_theta_phi(0.3, 1.0);
+        let mut beam = base.clone();
+        beam.steer(target, SteeringMode::TrueTimeDelay);
+        for (a, b) in [
+            (&base.taper, &beam.taper),
+            (&base.excitation_phase_rad, &beam.excitation_phase_rad),
+            (&base.amplitude, &beam.amplitude),
+            (&base.phase, &beam.phase),
+        ] {
+            assert!(Arc::ptr_eq(a, b));
+        }
+        assert!(!Arc::ptr_eq(&base.projection, &beam.projection));
+        // Phase shifters: the phases are the beam's own.
+        beam.steer(target, SteeringMode::Phase);
+        assert!(!Arc::ptr_eq(&base.phase, &beam.phase));
+        // Changing a beam's excitation leaves the array it was copied from.
+        let n = base.len();
+        let changed = beam.with_excitation(&vec![0.5; n], &vec![0.1; n]).unwrap();
+        assert_eq!(changed.excitation().0[0], 0.5);
+        assert_eq!(base, uneven(40, SteeringMode::TrueTimeDelay));
+    }
+
     /// `n` elements on a 0.6 λ triangular lattice with uneven amplitudes and
     /// phases, steered off axis.
     fn uneven(n: usize, mode: SteeringMode) -> PhasedArray<Isotropic> {
@@ -934,7 +1003,7 @@ mod tests {
         let q = b.clone().with_phase_bits(Some(3)).unwrap();
         assert_eq!(q.phase_bits(), Some(3));
         let quantum = TAU / 8.0;
-        for p in &q.phase {
+        for p in q.phase.iter() {
             let k = p / quantum;
             assert_close(k, k.round(), 1e-9);
         }
