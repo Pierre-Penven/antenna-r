@@ -49,6 +49,9 @@ No persistence. Key in-memory structures:
   Every per-element list is behind an `Arc` too (ADR 0009): a copy costs no list, and steering it
   replaces its projection `r_n · û0` alone, or its phases as well with phase shifters. Changing the
   taper, failures or errors of a copy leaves the original as it was.
+  Towards its own steering direction, a true-time-delay beam whose element phases are all zero
+  returns the sum of its amplitudes (kept as the lanes of the sum would add them) without summing
+  over the elements: the same value to the bit (ADR 0010).
 - `Steered<P>`: pattern, mount, limits, axes, roll, bias and the combined rotation matrix.
 
 ## 4. Interfaces

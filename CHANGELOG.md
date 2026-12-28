@@ -50,6 +50,9 @@ All notable changes to this project are documented here. The format follows
 - Steering a copy of a `PhasedArray` is 14 times faster (7.6 → 0.54 µs) for 1 024 elements by true time delay: copies share their
   per-element values, and steering replaces only what depends on the direction. Gains change by
   rounding only (ADR 0009).
+- The gain of a true-time-delay beam towards its own steering direction no longer sums over the
+  elements: every element is in phase there, and the factor is the sum of the amplitudes, kept when
+  the array is built. The value is the same to the bit; 7.2 µs → 16 ns for 1 024 elements (ADR 0010).
 - Synthesis with a maximised coverage level aims at the power mean of the coverage gains (was the
   median) and keeps shaping until the weakest sample reaches it: a coverage-only goal far wider
   than the start beam is now filled instead of being returned unchanged as "feasible".

@@ -79,6 +79,12 @@ pub struct PhasedArray<E> {
     projection: Arc<[f64]>,
     phase: Arc<[f64]>,
     power: f64,
+    /// The array factor towards the steering direction when every element
+    /// is in phase there: the amplitudes, added as the lanes add them.
+    in_phase_sum: f64,
+    /// `true` if every element phase is zero (true time delay, no excitation
+    /// phase or phase error).
+    in_phase: bool,
 }
 
 /// Wavenumber `2π f / c` (rad/m).
@@ -211,6 +217,8 @@ impl<E: GainPattern> PhasedArray<E> {
             projection: Arc::default(),
             phase: Arc::default(),
             power: 0.0,
+            in_phase_sum: 0.0,
+            in_phase: false,
         };
         array.rebuild()?;
         Ok(array)
@@ -448,8 +456,23 @@ impl<E: GainPattern> PhasedArray<E> {
     /// branch-free sine and cosine, so that it vectorises (each term within
     /// `1e-15` of `f64::sin_cos`); if an element phase exceeds `10⁶` rad
     /// (elements kilometres apart) the sum is redone with `f64::sin_cos`.
+    ///
+    /// Towards the steering direction itself, a true-time-delay beam without
+    /// excitation phases or phase errors has every element in phase at any
+    /// frequency: the factor is the sum of the amplitudes, returned without
+    /// the sum over the elements and equal to it to the bit (ADR 0010).
     #[must_use]
     pub fn array_factor(&self, dir: Direction, freq_hz: f64) -> Complex {
+        let same = |a: f64, b: f64| a.to_bits() == b.to_bits();
+        let to = self.steering;
+        if self.in_phase
+            && freq_hz.is_finite()
+            && same(dir.u(), to.u())
+            && same(dir.v(), to.v())
+            && same(dir.w(), to.w())
+        {
+            return Complex::new(self.in_phase_sum, 0.0);
+        }
         let terms = self.terms(dir, freq_hz);
         terms.lane_sum().unwrap_or_else(|| terms.reference_sum())
     }
@@ -510,6 +533,18 @@ impl<E: GainPattern> PhasedArray<E> {
             .map(|((a, f), e)| if *f { 0.0 } else { a * rf_r::db::amplitude_from_db(*e) })
             .collect();
         self.power = self.amplitude.iter().map(|a| a * a).sum();
+        // As `Terms::lane_sum` adds terms of phase zero: by lanes, the rest in the first.
+        let (lanes, rest) = self.amplitude.as_chunks::<AF_LANES>();
+        let mut sums = lanes.iter().fold([0.0; AF_LANES], |mut sums, chunk| {
+            for (sum, a) in sums.iter_mut().zip(chunk) {
+                *sum += a;
+            }
+            sums
+        });
+        for a in rest {
+            sums[0] += a;
+        }
+        self.in_phase_sum = (sums[0] + sums[1]) + (sums[2] + sums[3]);
         if self.power <= 0.0 {
             return Err(invalid("amplitudes", "no radiating element"));
         }
@@ -551,6 +586,7 @@ impl<E: GainPattern> PhasedArray<E> {
                 quantise_phase(ideal, bits) + e
             })
             .collect();
+        self.in_phase = self.mode == SteeringMode::TrueTimeDelay && self.phase.iter().all(|p| *p == 0.0);
     }
 }
 
@@ -930,6 +966,68 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn towards_its_steering_direction_a_delay_beam_needs_no_sum() {
+        let target = Direction::from_uv(0.2, -0.1).unwrap();
+        for n in [1, 2, 3, 4, 5, 7, 8, 446] {
+            // Uneven amplitudes, three elements failed when there are enough, no phases.
+            let d = 0.6 * lambda();
+            let pos: Vec<Vec3> = (0..n)
+                .map(|i| Vec3::new(d * (i % 23) as f64, d * (i / 23) as f64, 0.001 * (i % 3) as f64))
+                .collect();
+            let amplitudes: Vec<f64> = (0..n).map(|i| 0.5 + 0.05 * ((i * 7) % 11) as f64).collect();
+            let failed: Vec<usize> = [1, 5, 9].into_iter().filter(|i| *i < n - 1).collect();
+            let mut a = PhasedArray::new(iso(), &pos, F)
+                .unwrap()
+                .with_amplitudes(&amplitudes)
+                .unwrap()
+                .with_failed_elements(&failed)
+                .unwrap();
+            a.steer(target, SteeringMode::TrueTimeDelay);
+            assert!(a.in_phase);
+            for f in [0.5 * F, F, 1.07 * F] {
+                let summed = a.terms(target, f).lane_sum().unwrap();
+                assert_eq!(summed.im.to_bits(), 0.0_f64.to_bits());
+                let direct = a.array_factor(target, f);
+                assert_eq!(
+                    (direct.re.to_bits(), direct.im.to_bits()),
+                    (summed.re.to_bits(), summed.im.to_bits()),
+                    "n = {n}"
+                );
+            }
+            // Next to it, and at a frequency that is not one, the sum as before.
+            let near = Direction::from_uv(0.2 + 1e-9, -0.1).unwrap();
+            assert_eq!(a.array_factor(near, F), a.terms(near, F).lane_sum().unwrap());
+            assert!(a.array_factor(target, f64::NAN).re.is_nan());
+            assert!(a.array_factor(target, f64::INFINITY).re.is_nan());
+        }
+    }
+
+    #[test]
+    fn only_a_delay_beam_without_phases_is_in_phase() {
+        let target = Direction::from_uv(0.2, -0.1).unwrap();
+        let mut a = ula(8);
+        assert!(!a.in_phase);
+        a.steer(target, SteeringMode::TrueTimeDelay);
+        assert!(a.in_phase);
+        let n = a.len();
+        let shaped = a.clone().with_excitation(&vec![1.0; n], &vec![0.3; n]).unwrap();
+        assert!(!shaped.in_phase);
+        assert_eq!(
+            shaped.array_factor(target, F),
+            shaped.terms(target, F).lane_sum().unwrap()
+        );
+        assert!(!a.clone().with_errors(&vec![0.0; n], &vec![0.01; n]).unwrap().in_phase);
+        // Excitation phases quantised to zero leave it in phase; phase shifters do not.
+        assert!(a.clone().with_phase_bits(Some(3)).unwrap().in_phase);
+        a.steer(target, SteeringMode::Phase);
+        assert!(!a.in_phase);
+        assert_eq!(
+            a.array_factor(target, 1.1 * F),
+            a.terms(target, 1.1 * F).lane_sum().unwrap()
+        );
     }
 
     #[test]
